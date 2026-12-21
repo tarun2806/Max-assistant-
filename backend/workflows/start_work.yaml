@@ -1,0 +1,26 @@
+name: Start Work Mode
+description: Opens development tools and communication apps.
+trigger:
+  type: manual
+  keywords: ["start work", "coding mode", "dev mode"]
+
+steps:
+  - name: Open VS Code
+    action: open_app
+    params:
+      app_name: "Visual Studio Code"
+
+  - name: Open Browser
+    action: open_app
+    params:
+      app_name: "Google Chrome"
+
+  - name: Open Slack
+    action: open_app
+    params:
+      app_name: "Slack"
+
+  - name: Announce Readiness
+    action: tts_speak
+    params:
+      text: "Work environment initialized, Sir. Ready to code."

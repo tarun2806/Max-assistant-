@@ -1,0 +1,50 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.vault_key
+.vault_key
+backend/secure/
+backend/backend/secure/
+secure/
+*.key
+backend/data/owner_identity.png
+backend/data/owner_vector.npy
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Local AI models (too large for Git)
+/models/
+
+# Logs & temporary recordings
+logs/
+backend/logs/
+*.log
+temp_voice_*
+*.wav
+*.webm
+
+# Runtime memory / local state
+memory_data/
+backend/memory/long_term.json
+backend/memory/.vault_key
+
+# OS / Editor
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo

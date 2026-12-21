@@ -1,0 +1,21 @@
+name: Morning Briefing
+description: Reads the calendar and weather.
+trigger:
+  type: schedule
+  cron: "0 9 * * *" # Every day at 9 AM
+
+steps:
+  - name: Get Calendar
+    action: get_calendar_events # Assuming this capability exists or will be added
+    params:
+      limit: 5
+
+  - name: Check Weather
+    action: search_web
+    params:
+      query: "current weather forecast"
+
+  - name: Speak Briefing
+    action: tts_speak
+    params:
+      text: "Good morning. You have upcoming events and the weather looks clear."

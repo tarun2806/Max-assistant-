@@ -1,0 +1,128 @@
+@import "tailwindcss";
+
+@theme {
+    --color-max-gold: #c5a028; /* Slightly more muted gold */
+    --color-max-gold-bright: #ffdf4d;
+    --color-max-gold-dim: #8a7026;
+    --color-max-bg: #010102; /* Deeper black */
+    --color-max-emerald: #2ecc71;
+    --color-max-red: #e74c3c;
+
+    --font-outfit: "Outfit", sans-serif;
+    --font-inter: "Inter", sans-serif;
+    --font-mono: "JetBrains Mono", monospace;
+}
+
+/* Base Level Resets - Using a slightly smaller base scale to fix enlargement */
+@layer base {
+    :root {
+        --max-bg: #020204;
+    }
+
+    html, body, #root {
+        height: 100%;
+        width: 100%;
+        margin: 0;
+        padding: 0;
+        background-color: var(--max-bg);
+        overflow: hidden;
+    }
+
+    .MayaApp {
+        height: 100%;
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+    }
+}
+
+/* Premium Component System - Stabilizing Grid and Scaling */
+@layer components {
+    .premium-card {
+        @apply relative bg-[#060608]/80 backdrop-blur-2xl border border-white/[0.04] rounded-2xl overflow-hidden;
+        box-shadow: 0 4px 30px rgba(0,0,0,0.5);
+    }
+
+    .premium-card::before {
+        content: '';
+        @apply absolute inset-0 pointer-events-none opacity-[0.01];
+        background-image: url("https://www.transparenttextures.com/patterns/stardust.png");
+    }
+    
+    .technical-header {
+        @apply px-6 py-4 border-b border-white/[0.03] flex items-center justify-between bg-white/[0.02] relative;
+    }
+
+    /* Brackets refined */
+    .corner-bracket {
+        @apply absolute w-3 h-3 border-[#d4af37]/30 pointer-events-none opacity-30 z-50;
+    }
+    .bracket-tl { @apply top-2 left-2 border-t border-l rounded-tl-sm; }
+    .bracket-tr { @apply top-2 right-2 border-t border-r rounded-tr-sm; }
+    .bracket-bl { @apply bottom-2 left-2 border-b border-l rounded-bl-sm; }
+    .bracket-br { @apply bottom-2 right-2 border-b border-r rounded-br-sm; }
+
+    .technical-label {
+        @apply text-[10px] font-bold tracking-[0.35em] text-white/50 uppercase font-outfit;
+    }
+
+    .nav-button {
+        @apply relative px-4 py-2 rounded-xl text-[9px] font-semibold tracking-[0.15em] transition-all duration-300 flex items-center gap-2 border border-transparent hover:bg-white/[0.05] text-white/40;
+    }
+
+    .nav-button-active {
+        @apply bg-[#d4af37]/10 border-[#d4af37]/30 text-[#d4af37] shadow-[0_0_20px_rgba(212,175,55,0.05)];
+    }
+
+    .status-indicator {
+        @apply font-mono text-[8px] tracking-[0.2em] flex items-center gap-2.5 px-4 py-2 bg-white/[0.02] border border-white/[0.05] rounded-xl text-white/40;
+    }
+
+    .chat-bubble-assistant {
+        @apply bg-white/[0.03] border border-white/[0.08] text-white/90 rounded-2xl rounded-tl-none backdrop-blur-md;
+    }
+
+    .chat-bubble-user {
+        @apply bg-[#d4af37]/10 border border-[#d4af37]/30 text-[#d4af37]/90 rounded-2xl rounded-tr-none backdrop-blur-sm;
+    }
+
+    .input-field {
+        @apply w-full bg-[#08080a]/90 border border-white/[0.08] rounded-2xl px-8 py-5 text-sm text-white font-inter tracking-wide focus:outline-none focus:border-[#d4af37]/40 transition-all shadow-2xl;
+    }
+
+    .custom-scrollbar::-webkit-scrollbar { width: 3px; }
+    .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+    .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(212, 175, 55, 0.1); border-radius: 10px; }
+}
+
+/* Lattice System - More Passive */
+.lattice-line {
+    @apply absolute bg-white/[0.005] pointer-events-none;
+}
+.lattice-v { @apply w-px h-full; }
+.lattice-h { @apply h-px w-full; }
+
+/* Global Cinematic Effects */
+.glow-gold { filter: drop-shadow(0 0 8px rgba(212, 175, 55, 0.2)); }
+.glow-emerald { filter: drop-shadow(0 0 8px rgba(57, 255, 20, 0.3)); }
+
+@keyframes scanline {
+    0% { transform: translateY(-100%); }
+    100% { transform: translateY(100vh); }
+}
+
+.scanline {
+    @apply fixed inset-0 pointer-events-none z-[100] opacity-[0.005];
+    background: linear-gradient(to bottom, transparent, #d4af37, transparent);
+    height: 15vh;
+    animation: scanline 30s linear infinite;
+}
+
+.maya-app-container {
+    @apply flex-1 flex flex-col bg-max-bg overflow-hidden relative;
+    background: radial-gradient(circle at 50% 50%, #050508 0%, #010102 100%);
+}
+
+.panel-tag {
+    @apply absolute -top-1 left-8 px-3 py-1 bg-[#020204] border border-white/[0.08] text-[8px] font-bold tracking-[0.3em] text-white/30 uppercase z-[70] rounded-sm;
+}

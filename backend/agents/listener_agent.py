@@ -1,0 +1,158 @@
+import logging
+import os
+import time
+import subprocess
+import json
+import numpy as np
+from typing import Dict, Any, List
+from core.agent_bus import AgentBus
+from hardware_io.stt import STTEngine
+
+logger = logging.getLogger("LISTENER_AGENT")
+
+class ListenerAgent:
+    """
+    MAX OS v4.0 Reflex-Aware Listening Agent
+    Responsibility: Multi-stage Streaming Transcription -> Reflex Triggering.
+    Implemented with Rolling Window Chunks (2-3s) for sub-second latency.
+    """
+    def __init__(self, bus: AgentBus):
+        self.bus = bus
+        self.stt = STTEngine()
+        self.bus.subscribe("AUDIO_INPUT", self.handle_audio)
+        self.bus.subscribe("STOP_LISTENER", self.stop_processing)
+        self.is_processing = False
+        self.current_request_id = None
+        self.last_audio_time = time.time()
+
+    def _get_duration(self, path: str) -> float:
+        try:
+            cmd = [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", path
+            ]
+            output = subprocess.check_output(cmd).decode().strip()
+            return float(output)
+        except:
+            return 0.0
+
+    def handle_audio(self, payload: Dict[str, Any]):
+        path = payload.get("path")
+        request_id = payload.get("request_id")
+        context = payload.get("context", {})
+        is_archival = context.get("purpose") == "archival"
+        
+        self.last_audio_time = time.time()
+        self.current_request_id = request_id
+        self.is_processing = True
+        
+        if not path or not os.path.exists(path):
+            logger.error("❌ Listener: Invalid audio path.")
+            return
+
+        # 🚀 ARCHIVAL MODE (Slow Path / Memory Only)
+        if is_archival:
+            logger.info(f"💾 Listener: Processing archival audio for {request_id}...")
+            try:
+                # Full File Transcription (High Fidelity)
+                full_text = self.stt.transcribe(path).strip()
+                if full_text:
+                    logger.info(f"💾 Archival Result: '{full_text}'")
+                    # 1. Save to Memory
+                    self.bus.emit("SAVE_MEMORY", {
+                        "text": full_text,
+                        "request_id": request_id, 
+                        "source": "voice_archival"
+                    })
+                    # 2. Semantic Indexing (Implicit via MemoryAgent)
+            except Exception as e:
+                logger.error(f"❌ Archival Failed: {e}")
+            finally:
+                self.is_processing = False
+            return
+
+        # ⚡ INTERACTIVE MODE (Legacy/Backend-Only Clients)
+        duration = self._get_duration(path)
+        logger.info(f"🎙️ Listener: Streaming {duration:.1f}s audio for {request_id}")
+        
+        # 0. INTERRUPT
+        self.bus.emit("STOP_OUTPUT", {})
+        
+        # 1. ROLLING WINDOW PROCESSING (Requirement: 2-3s overlapping chunks)
+        # Slicing the file manually allows us to trigger reflexes MUCH faster than waiting for Whisper
+        # to process the entire recording or even full segments.
+        
+        full_transcript = ""
+        last_processed_text = ""
+        
+        # Config
+        window_size = 3.0
+        step_size = 1.5 # 50% overlap
+        
+        try:
+            current_start = 0.0
+            while current_start < duration:
+                if not self.is_processing: break
+                
+                # Extract chunk using ffmpeg (very fast)
+                chunk_path = f"{path}_chunk_{current_start}.wav"
+                subprocess.run([
+                    "ffmpeg", "-y", "-ss", str(current_start), "-t", str(window_size),
+                    "-i", path, "-ar", "16000", "-ac", "1", chunk_path
+                ], check=False, capture_output=True)
+                
+                # Transcribe the small window
+                chunk_text = self.stt.transcribe(chunk_path).strip()
+                
+                if chunk_text:
+                    # Deduplication Simple: Append new words not in the tail of full_transcript
+                    # For a basic v4.0 implementation, we use a simple set-based approach or 
+                    # just verify if the chunk_text adds new info.
+                    if chunk_text.lower() not in full_transcript.lower():
+                        if not full_transcript:
+                            full_transcript = chunk_text
+                        else:
+                            # Merge logic: if chunk starts with end of full_transcript, trim it.
+                            # For a basic v4.0 implementation, we use a simple set-based approach or 
+                            # just verify if the chunk_text adds new info.
+                            full_transcript += " " + chunk_text
+                        
+                        # Emit Partial
+                        self.bus.emit("PARTIAL_TRANSCRIPT", {
+                            "text": full_transcript,
+                            "request_id": request_id
+                        })
+                        self.bus.emit("UI_TEXT", {"text": f"Heard: {full_transcript}..."})
+
+                # Cleanup chunk
+                if os.path.exists(chunk_path): os.remove(chunk_path)
+                
+                current_start += step_size
+
+            # 2. FINALIZATION / COGNITIVE HANDOFF
+            if self.is_processing and full_transcript:
+                logger.info(f"📝 Listener: Final Sequence -> '{full_transcript}'")
+                self.bus.emit("VOICE_TEXT", {
+                    "text": full_transcript,
+                    "source": "voice",
+                    "request_id": request_id,
+                    "context": payload.get("context", {})
+                })
+        
+        except Exception as e:
+            logger.error(f"❌ Listener Streaming Error: {e}")
+        finally:
+            self.is_processing = False
+
+    def stop_processing(self, payload: Dict[str, Any]):
+        if payload.get("request_id") == self.current_request_id:
+            logger.info("🛑 Listener: Stopping stream (Reflex Intercept).")
+            self.is_processing = False
+
+    def heartbeat(self):
+        # 💤 RESOURCE GUARD: Unload Whisper if idle > 5 minutes
+        if time.time() - self.last_audio_time > 300:
+            logger.info("💤 Listener: Unloading STT model due to inactivity.")
+            self.stt.unload_model()
+            
+        self.bus.emit("AGENT_HEARTBEAT", {"agent": "listener_agent"})

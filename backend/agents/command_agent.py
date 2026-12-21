@@ -1,0 +1,246 @@
+import logging
+import subprocess
+from typing import Dict, Any
+from core.agent_bus import AgentBus
+from core.security_manager import SecurityManager
+from core.kernel_state import kernel_state, SystemState
+from core.capabilities import capability_manager
+
+logger = logging.getLogger("COMMAND_AGENT")
+
+class CommandAgent:
+    """
+    MAX OS v4.0 Command Agent (Motor Cortex)
+    Responsibility: OS-level execution (Apps, Files) with status reporting.
+    """
+    def __init__(self, bus: AgentBus):
+        self.bus = bus
+        self.bus.subscribe("EXECUTE_COMMAND_AGENT", self.handle_task)
+        self.bus.subscribe("OPEN_APP_REQUEST", self.handle_open)
+        self.bus.subscribe("OPEN_APP", self.handle_open_reflex)
+        self.bus.subscribe("CLOSE_APP", self.handle_close_reflex)
+        self.bus.subscribe("CAMERA_CONTROL", self.handle_camera_control)
+        
+        # 🧩 Register Strategic Capabilities
+        capability_manager.register(
+            "open_app", 
+            "Launches a macOS application by name.",
+            {"app": "Name of the app"},
+            "EXECUTE_COMMAND_AGENT"
+        )
+        capability_manager.register(
+            "search_web",
+            "Triggers a web search in the default browser.",
+            {"query": "The search term"},
+            "EXECUTE_COMMAND_AGENT"
+        )
+        capability_manager.register(
+            "control_camera",
+            "Turns the camera on or off for visual processing.",
+            {"action": "Either 'on', 'off', 'start', 'stop', 'enable', or 'disable'"},
+            "CAMERA_CONTROL"
+        )
+
+    def handle_task(self, payload: Dict[str, Any]):
+        action = payload.get("action")
+        params = payload.get("params", {})
+        
+        # 🛑 STRESS GUARD: Block Execution in DEGRADED or DIAGNOSTIC mode
+        curr_state = kernel_state.get_state()
+        if curr_state in [SystemState.DIAGNOSTIC, SystemState.DEGRADED, SystemState.ERROR]:
+             mode_msg = "Degraded" if curr_state == SystemState.DEGRADED else "Diagnostic"
+             if curr_state == SystemState.ERROR: mode_msg = "Error/Panic"
+             
+             logger.warning(f"🛑 CommandAgent: Action '{action}' blocked in {mode_msg} mode.")
+             
+             self.bus.emit("TASK_COMPLETED", {
+                "plan_id": payload.get("plan_id"),
+                "task_id": payload.get("task_id"),
+                "status": "throttled",
+                "result": f"System is in {mode_msg} mode. Execution paused to maintain stability.",
+                "request_id": payload.get("request_id")
+             })
+             
+             # Conversational feedback
+             feedback = f"Sir, I've paused execution as I am currently in {mode_msg} mode. Memory and reasoning remain active."
+             self.bus.emit("AGENT_RESPONSE_COMPLETE", {"text": feedback, "request_id": payload.get("request_id")}, sender="command_agent")
+             return
+
+        logger.info(f"🛠️ CommandAgent: Executing '{action}' with {params}")
+        
+        status = "success"
+        error = None
+        result_msg = None
+        
+        try:
+            if action == "open_app":
+                result_msg = self.handle_open({"app": params.get("app")})
+            elif action == "search_app_store":
+                self.handle_app_store_search(params.get("query", params.get("app")))
+                result_msg = f"Searching App Store for {params.get('app')}"
+            elif action == "search_web":
+                query = params.get("query")
+                self.bus.emit("BROWSER_SEARCH", {"query": query})
+                result_msg = f"Web search triggered for {query}"
+            else:
+                raise ValueError(f"Unknown action: {action}")
+        except Exception as e:
+            status = "failure"
+            error = str(e)
+            logger.error(f"❌ CommandAgent Failure: {error}")
+        
+        # RULE: Confirm achievement and exit with telemetry
+        self.bus.emit("TASK_COMPLETED", {
+            "plan_id": payload.get("plan_id"),
+            "task_id": payload.get("task_id"),
+            "status": status,
+            "error": error,
+            "result": result_msg,
+            "request_id": payload.get("request_id")
+        })
+
+    def handle_open(self, payload: Dict[str, Any]):
+        if kernel_state.get_state() == SystemState.DIAGNOSTIC: return "Open App blocked in Diagnostic Mode."
+        
+        app_name = payload.get("app", "").strip()
+        if not app_name: return "No app name provided."
+        
+        # 🧠 App Intuition Mapping
+        APP_MAP = {
+            "calendar": "Calendar",
+            "vscode": "Visual Studio Code",
+            "code": "Visual Studio Code",
+            "browser": "Safari",
+            "chrome": "Google Chrome",
+            "notes": "Notes",
+            "sublime": "Sublime Text",
+            "terminal": "Terminal",
+            "finder": "Finder",
+            "settings": "System Settings",
+            "app store": "App Store",
+            "appstore": "App Store",
+            "maps": "Maps",
+            "finder": "Finder",
+            "music": "Music",
+            "calculator": "Calculator",
+            "calendar": "Calendar",
+            "contacts": "Contacts",
+            "messages": "Messages",
+            "facetime": "FaceTime",
+            "safari": "Safari"
+        }
+        
+        # Normalize name
+        target_app = APP_MAP.get(app_name.lower(), app_name)
+        
+        try:
+            logger.info(f"🚀 CommandAgent: Launching -> {target_app}")
+            # Try exact name first using SecurityManager
+            try:
+                SecurityManager.execute_safe(["open", "-a", target_app])
+                return f"Successfully opened {target_app}"
+            except Exception:
+                # Fallback: Try fuzzy search
+                try:
+                    # mdfind is allowed
+                    proc = SecurityManager.execute_safe(
+                        ["mdfind", f"kMDItemContentType == 'com.apple.application-bundle' && kMDItemDisplayName == '*{target_app}*'"],
+                        capture_output=True, text=True
+                    )
+                    search_res = proc.stdout.strip().split('\n')[0]
+                    
+                    if search_res:
+                        SecurityManager.execute_safe(["open", search_res])
+                        logger.info(f"✅ Fuzzy Match Success: {search_res}")
+                        return f"Launched fuzzy match: {search_res}"
+                    else:
+                        raise Exception("No fuzzy match found.")
+                except:
+                    # Final Fallback: URL assumes domain
+                    domain = f"{app_name.lower().replace(' ', '')}.com"
+                    self.bus.emit("OPEN_URL", {"url": f"https://{domain}"})
+                    self.bus.emit("UI_TEXT", {"text": f"Redirecting to {domain}, Sir."})
+                    return f"App not found, redirected to {domain}"
+
+        except Exception as e:
+            return f"Error: {str(e)}"
+
+    def handle_open_reflex(self, payload: Dict[str, Any]):
+        # Priority 1: Direct 'app' key
+        app_name = payload.get("app")
+        request_id = payload.get("request_id")
+        
+        # Priority 2: Fallback to match_groups (Legacy)
+        if not app_name:
+            match_groups = payload.get("match_groups", [])
+            if len(match_groups) >= 2:
+                app_name = match_groups[1]
+                
+        if app_name:
+            result_msg = self.handle_open({"app": app_name})
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": result_msg,
+                "request_id": request_id
+            }, sender="command_agent")
+
+    def handle_close_reflex(self, payload: Dict[str, Any]):
+        match_groups = payload.get("match_groups", [])
+        request_id = payload.get("request_id")
+        if len(match_groups) >= 2:
+            app_name = match_groups[1]
+            try:
+                # 🛡️ Safe Execution
+                SecurityManager.execute_safe(["pkill", "-i", app_name])
+                msg = f"Successfully closed {app_name}, Sir."
+                logger.info(f"✅ App Closed: {app_name}")
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": msg,
+                    "request_id": request_id
+                }, sender="command_agent")
+            except Exception as e:
+                logger.error(f"❌ Failed to close {app_name}: {e}")
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": f"Error closing {app_name}: {str(e)}",
+                    "request_id": request_id
+                }, sender="command_agent")
+
+    def handle_app_store_search(self, query: str):
+        if not query: return
+        logger.info(f"🍎 CommandAgent: Searching App Store for -> {query}")
+        url = f"https://www.apple.com/us/search/{query.replace(' ', '-')}"
+        # 🛡️ Safe Execution
+        try:
+            SecurityManager.execute_safe(["open", url], check=False)
+        except Exception as e:
+            logger.error(f"❌ App Store Search Failed: {e}")
+
+    def handle_camera_control(self, payload: Dict[str, Any]):
+        """Handles camera on/off commands."""
+        action = payload.get("action", "").lower()
+        request_id = payload.get("request_id")
+        
+        # Normalize action
+        if action in ["on", "start", "enable", "activate", "open"]:
+            logger.info("📹 CommandAgent: Activating camera...")
+            self.bus.emit("START_VISION", {"request_id": request_id})
+            self.bus.emit("UI_CAMERA_CONTROL", {"action": "on", "request_id": request_id})
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Camera activated, Sir. Visual processing online.",
+                "request_id": request_id
+            }, sender="command_agent")
+        elif action in ["off", "stop", "disable", "deactivate", "close"]:
+            logger.info("📹 CommandAgent: Deactivating camera...")
+            self.bus.emit("STOP_VISION", {"request_id": request_id})
+            self.bus.emit("UI_CAMERA_CONTROL", {"action": "off", "request_id": request_id})
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Camera deactivated, Sir.",
+                "request_id": request_id
+            }, sender="command_agent")
+        else:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Please specify 'on' or 'off' for camera control.",
+                "request_id": request_id
+            }, sender="command_agent")
+
+    def heartbeat(self):
+        self.bus.emit("AGENT_HEARTBEAT", {"agent": "command_agent"})

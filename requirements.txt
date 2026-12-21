@@ -1,0 +1,25 @@
+fastapi
+uvicorn
+python-dotenv
+pydantic
+requests
+wikipedia
+pyjokes
+python-multipart
+psutil
+opencv-python-headless
+numpy
+httpx
+
+# Voice System (Optional - Toggle in UI)
+pvporcupine==3.0.2
+faster-whisper==1.0.3
+sounddevice==0.4.7
+soundfile==0.12.1
+piper-tts==1.2.0
+pyaudio==0.2.14
+pyautogui
+youtube-transcript-api
+pyobjc-framework-Vision
+pyobjc-framework-Quartz
+pyobjc-framework-Cocoa
