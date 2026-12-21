@@ -1,12 +1,16 @@
 import asyncio
+import os
 import websockets
-import sys
 
 async def test_ws():
-    uri = "ws://127.0.0.1:8000/ws?token=max_secure_v4_2026"
+    token = os.getenv("MAX_ACCESS_TOKEN")
+    if not token:
+        print("Set MAX_ACCESS_TOKEN to run this manual script.")
+        return
+    uri = "ws://127.0.0.1:8000/ws"
     try:
         async with websockets.connect(uri) as websocket:
-            print("Successfully connected!")
+            print("Connected!")
             greeting = await websocket.recv()
             print(f"Received: {greeting}")
     except Exception as e:

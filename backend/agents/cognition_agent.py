@@ -355,6 +355,7 @@ class CognitionAgent:
             # 🧠 SMART FILE AUTO-SAVE: If prompt mentions writing to a file, save the generated content
             import re
             import os
+            from core.security_manager import SecurityManager
             file_keywords = ['write to', 'save to', 'create file', 'write a summary to']
             if any(kw in prompt.lower() for kw in file_keywords):
                 # Extract file path using regex
@@ -366,15 +367,18 @@ class CognitionAgent:
                         full_path = os.path.join(os.path.expanduser('~/Desktop'), filename)
                     else:
                         full_path = os.path.expanduser(filename)
-                    
-                    logger.info(f"🧠 Smart Save: Auto-saving generated content to {full_path}")
-                    
-                    # Emit file creation event
-                    self.bus.emit("FILE_CREATE_REQUEST", {
-                        "path": full_path,
-                        "content": clean_response,
-                        "request_id": request_id
-                    })
+
+                    if not SecurityManager.validate_path(full_path, "write"):
+                        logger.warning("🧠 Smart Save blocked by security policy: %s", full_path)
+                    else:
+                        logger.info(f"🧠 Smart Save: Auto-saving generated content to {full_path}")
+
+                        # Emit file creation event
+                        self.bus.emit("FILE_CREATE_REQUEST", {
+                            "path": full_path,
+                            "content": clean_response,
+                            "request_id": request_id
+                        })
 
             # Finalize response
 

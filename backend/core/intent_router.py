@@ -1,3 +1,4 @@
+import asyncio
 import re
 import logging
 from typing import Dict, Any, List
@@ -25,9 +26,11 @@ class IntentRouter:
         self.bus.subscribe("PARTIAL_TRANSCRIPT", self.handle_partial)
 
     def route(self, payload: Dict[str, Any]):
-        """Async wrapper for routing."""
-        if self.bus.loop:
-            self.bus.loop.create_task(self._async_route(payload))
+        """Thread-safe async wrapper for routing onto the bus event loop."""
+        if self.bus.loop and self.bus.loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._async_route(payload), self.bus.loop)
+        else:
+            logger.warning("IntentRouter: Bus event loop unavailable; cannot route request.")
 
     async def _async_route(self, payload: Dict[str, Any]):
         text = payload.get("text", "").lower().strip()

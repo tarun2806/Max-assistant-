@@ -5,15 +5,17 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from core.config import MEMORY_DIR
+
 logger = logging.getLogger("SECURITY_VAULT")
 
 class SecureMemoryVault:
     """
     MAX OS v4.0 Secure Memory Vault
-    Responsibility: AES-256 Encryption for sensitive long-term facts.
-    Key Strategy: Locally generated HW-bound key.
+    Responsibility: Encryption for sensitive long-term facts.
+    Key Strategy: Anchored local key file (never cwd-relative).
     """
-    def __init__(self, key_path: str = "backend/memory/.vault_key"):
+    def __init__(self, key_path: str = str(MEMORY_DIR / ".vault_key")):
         self.key_path = key_path
         self.fernet = None
         self._initialize_vault()

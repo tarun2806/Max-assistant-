@@ -20,10 +20,13 @@ const getApiBaseUrl = () => {
 };
 
 const API_BASE_URL = getApiBaseUrl();
-const AUTH_TOKEN = import.meta.env.VITE_MAX_ACCESS_TOKEN || "max_secure_v4_2026";
-const WS_URL = `${API_BASE_URL.replace('http', 'ws')}/ws?token=${AUTH_TOKEN}`;
+const AUTH_TOKEN = import.meta.env.VITE_MAX_ACCESS_TOKEN || "";
+const WS_URL = `${API_BASE_URL.replace('http', 'ws')}/ws`;
+const WS_TICKET_URL = `${API_BASE_URL}/ws/ticket`;
 const HEALTH_URL = `${API_BASE_URL}/status`;
-axios.defaults.headers.common['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+if (AUTH_TOKEN) {
+    axios.defaults.headers.common['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+}
 
 // --- SUB-COMPONENTS ---
 
@@ -369,7 +372,7 @@ const Home = () => {
         } else { setIsRecording(false); }
     }, [isRecording, executeCommand]);
 
-    useWebSocket(WS_URL, HEALTH_URL, handleWsMessage);
+    useWebSocket(WS_URL, HEALTH_URL, WS_TICKET_URL, handleWsMessage);
 
     const getOrbState = () => {
         if (isBooting) return 'BOOTING';

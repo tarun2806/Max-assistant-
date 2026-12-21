@@ -5,6 +5,7 @@ import asyncio
 from typing import Dict, Any, List, Optional
 from core.agent_bus import bus_instance as bus
 from core.capabilities import capability_manager
+from core.config import BACKEND_DIR
 
 logger = logging.getLogger("WORKFLOW_ENGINE")
 
@@ -13,7 +14,7 @@ class WorkflowEngine:
     MAX OS Workflow Engine
     Executes declarative YAML workflows by orchestrating existing skills.
     """
-    def __init__(self, workflow_dir: str = "backend/workflows"):
+    def __init__(self, workflow_dir: str = str(BACKEND_DIR / "workflows")):
         self.workflow_dir = workflow_dir
         self.workflows: Dict[str, Dict[str, Any]] = {}
         self._running_tasks = {}
@@ -91,20 +92,20 @@ class WorkflowEngine:
             logger.info(f"  👉 Step: {step_name} [{action}]")
             
             try:
-                # Map actions to Bus Events
+                # Map actions to Bus Events using standardized producer/consumer payloads
                 if action == "open_app":
-                    bus.emit("OPEN_APP", {"app_name": params.get("app_name")})
-                
+                    bus.emit("OPEN_APP", {"app": params.get("app_name") or params.get("app")})
+
                 elif action == "tts_speak":
                     bus.emit("AGENT_RESPONSE_COMPLETE", {
                         "text": params.get("text"),
                         "sender": "workflow_engine"
                     })
-                    
+
                 elif action == "search_web":
                     bus.emit("EXECUTE_COMMAND_AGENT", {
                         "action": "search_web",
-                        "query": params.get("query")
+                        "params": {"query": params.get("query")},
                     })
                     
                 elif action == "delay":

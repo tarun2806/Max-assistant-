@@ -1,12 +1,14 @@
-import os
 import asyncio
+import inspect
+import logging
+import os
 import queue
 import threading
 import time
-import logging
-from typing import Dict, List, Callable, Any, Optional
+import uuid
 from collections import deque, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Set
 from .idle_controller import idle_guard
 
 # 🧠 Re-entrancy Guard (Thread Local)
@@ -33,7 +35,16 @@ class AgentBus:
         self.latest_focus_id = None # INTERRUPT: Track latest active response_id
         self.is_speaking = False # ECHO CANCEL: Track TTS state
         self.running = False
+        self._stopped = False
         self.loop = None
+        self._queue_task = None
+        self._dispatch_thread = None
+        self._watchdog_thread = None
+        self._lifecycle_lock = threading.Lock()
+        self._tasks_lock = threading.Lock()
+        self._pending_futures: Set[Any] = set()
+        self._sub_lock = threading.Lock()
+        self._executor_shutdown = False
         # 🧵 Optimize: Pool for handler execution (increased for performance)
         self.executor = ThreadPoolExecutor(max_workers=30, thread_name_prefix="AgentWorker")
         
@@ -92,11 +103,31 @@ class AgentBus:
         }
 
     def subscribe(self, event_type: str, handler: Callable, sender_filter: Optional[str] = None):
-        if event_type not in self.subscribers:
-            self.subscribers[event_type] = []
-        # Store as tuple (handler, filter)
-        self.subscribers[event_type].append((handler, sender_filter))
-        logger.info(f"👂 Subscribed: {handler.__name__} to '{event_type}' (Filter: {sender_filter or 'None'})")
+        if not event_type or not isinstance(event_type, str):
+            raise ValueError("event_type must be a non-empty string.")
+        if not callable(handler):
+            raise TypeError(f"Handler for '{event_type}' must be callable.")
+        with self._sub_lock:
+            subs = self.subscribers.setdefault(event_type, [])
+            entry = (handler, sender_filter)
+            if entry in subs:
+                logger.debug("Ignoring duplicate subscription for '%s'.", event_type)
+                return False
+            subs.append(entry)
+        handler_name = getattr(handler, "__name__", repr(handler))
+        logger.info(f"👂 Subscribed: {handler_name} to '{event_type}' (Filter: {sender_filter or 'None'})")
+        return True
+
+    def unsubscribe(self, event_type: str, handler: Callable, sender_filter: Optional[str] = None) -> bool:
+        with self._sub_lock:
+            subs = self.subscribers.get(event_type)
+            if not subs:
+                return False
+            entry = (handler, sender_filter)
+            if entry in subs:
+                subs.remove(entry)
+                return True
+        return False
 
     def emit(self, event_type: str, payload: Dict[str, Any], priority: int = 10, sender: Optional[str] = None):
         """
@@ -104,6 +135,10 @@ class AgentBus:
         priority: Lower is higher (0 = Emergency/System, 5 = Reflex, 10 = Normal, 20 = Low)
         sender: Optional name of the originating agent.
         """
+        if self._stopped:
+            logger.debug("Bus stopped; ignoring event '%s'.", event_type)
+            return
+
         # Wake the system on any event
         idle_guard.heartbeat()
 
@@ -203,10 +238,13 @@ class AgentBus:
                 self.results[res_id]["transcription"] = payload.get("text")
             
         # 📦 PUSH TO PRIORITY QUEUE
+        event_id = f"evt_{uuid.uuid4().hex[:12]}"
+        safe_payload = dict(payload)
+        safe_payload.setdefault("event_id", event_id)
         self.event_queue.put((priority, time.time(), {
+            "event_id": event_id,
             "type": event_type,
-            "type": event_type,
-            "payload": payload,
+            "payload": safe_payload,
         }))
 
         # 📜 HISTORY: Log event for Debug HUD
@@ -289,54 +327,152 @@ class AgentBus:
         return trace
 
     def start(self):
-        """Neural Activation: Spawns core processing loops."""
-        if self.running: return
-        self.running = True
-        self.watchdog_running = True
-        
-        # 🧵 Dispatcher: Dedicated thread for event routing
-        threading.Thread(target=self._dispatch_loop, name="BusDispatcher", daemon=True).start()
-        
-        # 🛡️ Watchdog: Health monitor
-        threading.Thread(target=self._watchdog_loop, name="BusWatchdog", daemon=True).start()
-        
-        logger.info("⚡ AgentBus Active: Nervous system online.")
+        """Neural Activation: Spawns core processing loops cleanly (supports restart)."""
+        with self._lifecycle_lock:
+            if self.running:
+                return
+            self._stopped = False
+            self.running = True
+            self.watchdog_running = True
+            self.loop = None
+            self._queue_task = None
+            # Recreate executor if previously shut down
+            if self._executor_shutdown:
+                self.executor = ThreadPoolExecutor(max_workers=30, thread_name_prefix="AgentWorker")
+                self._executor_shutdown = False
 
-    def stop(self):
-        """Neural Shutdown: Gracefully stop loops and pool."""
-        if not self.running: return
-        
-        logger.warning("🛑 Bus: Shutdown requested.")
-        self.running = False
-        self.watchdog_running = False
-        
-        if self.loop and self.loop.is_running():
-            # Schedule loop stop in the loop itself
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            
-        # Drain the executor 
-        self.executor.shutdown(wait=False)
-        logger.info("🛑 Bus: Shutdown sequence initiated.")
+            self._dispatch_thread = threading.Thread(
+                target=self._dispatch_loop, name="BusDispatcher", daemon=True
+            )
+            self._dispatch_thread.start()
+
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop, name="BusWatchdog", daemon=True
+            )
+            self._watchdog_thread.start()
+
+            logger.info("⚡ AgentBus Active: Nervous system online.")
+
+    def stop(self, timeout: float = 2.0):
+        """Deterministic shutdown: stop intake, wake queue, cancel & await tasks, close loop."""
+        with self._lifecycle_lock:
+            if not self.running and self._stopped:
+                return
+
+            logger.warning("🛑 Bus: Shutdown requested.")
+            self._stopped = True
+            self.running = False
+            self.watchdog_running = False
+
+            # Wake _process_queue immediately via high-priority sentinel
+            self.event_queue.put((0, time.time(), {"type": "__BUS_STOP__", "payload": {}}))
+
+            loop = self.loop
+            queue_task = self._queue_task
+            dispatch_thread = self._dispatch_thread
+            watchdog_thread = self._watchdog_thread
+
+        if loop and loop.is_running():
+            async def _graceful_shutdown():
+                # 1. Wait briefly for queue processor to exit on sentinel
+                if queue_task and not queue_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(queue_task), timeout=min(timeout / 2, 1.0))
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        queue_task.cancel()
+                        await asyncio.gather(queue_task, return_exceptions=True)
+
+                # 2. Cancel and await all remaining tracked async tasks
+                with self._tasks_lock:
+                    pending = list(self._pending_futures)
+                    self._pending_futures.clear()
+
+                asyncio_tasks = []
+                for fut in pending:
+                    if isinstance(fut, asyncio.Future):
+                        if not fut.done():
+                            fut.cancel()
+                        asyncio_tasks.append(fut)
+                    elif not fut.done():
+                        try:
+                            fut.cancel()
+                        except Exception:
+                            pass
+
+                if asyncio_tasks:
+                    await asyncio.gather(*asyncio_tasks, return_exceptions=True)
+
+                # 3. Stop the loop only after managed work is finished
+                loop.stop()
+
+            try:
+                shutdown_fut = asyncio.run_coroutine_threadsafe(_graceful_shutdown(), loop)
+                shutdown_fut.result(timeout=timeout)
+            except Exception as exc:
+                logger.warning("Bus shutdown coroutine error: %s", exc)
+                if loop.is_running():
+                    loop.call_soon_threadsafe(loop.stop)
+
+        # Join background threads cleanly
+        if dispatch_thread and dispatch_thread is not threading.current_thread():
+            dispatch_thread.join(timeout=timeout)
+        if watchdog_thread and watchdog_thread is not threading.current_thread():
+            watchdog_thread.join(timeout=timeout)
+
+        # Close loop only after dispatcher thread has exited
+        if loop and not loop.is_closed() and not loop.is_running():
+            try:
+                loop.close()
+            except Exception as exc:
+                logger.warning("Bus loop close warning: %s", exc)
+
+        # Clear stale queue entries so restart begins cleanly
+        self.flush_queue()
+
+        # Shut down worker pool cleanly
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self._executor_shutdown = True
+
+        with self._lifecycle_lock:
+            self.loop = None
+            self._queue_task = None
+            self._dispatch_thread = None
+            self._watchdog_thread = None
+
+        logger.info("🛑 Bus: Shutdown complete.")
 
     def _dispatch_loop(self):
         """Internal worker thread for heavy lifting and coroutine execution."""
-        # Create a dedicated event loop for this background thread
-        self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
-        
-        # Add the queue processor as a background task in the new loop
-        self.loop.create_task(self._process_queue())
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self.loop = loop
+
+        self._queue_task = loop.create_task(self._process_queue())
         logger.info("⚡ AGENT_BUS: Neural loop running in background thread.")
-        
-        # Run the loop forever
-        self.loop.run_forever()
+
+        try:
+            loop.run_forever()
+        finally:
+            # Ensure any remaining loop tasks are cancelled before exit
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+
+    def _get_next_event(self, timeout: float = 0.1):
+        """Returns next queue item or None on timeout (avoids unretrieved Empty exceptions)."""
+        try:
+            return self.event_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def wait_for_loop(self, timeout=5.0):
         """Blocks until the background loop is ready."""
         start_time = time.time()
-        while self.loop is None and (time.time() - start_time) < timeout:
-            time.sleep(0.1)
-        return self.loop is not None
+        while (self.loop is None or not self.loop.is_running()) and (time.time() - start_time) < timeout:
+            time.sleep(0.02)
+        return self.loop is not None and self.loop.is_running()
 
     async def _process_queue(self):
         """
@@ -371,15 +507,23 @@ class AgentBus:
                     logger.info("✅ Load Stabilized. Returning to READY.")
                     self._safe_transition("READY")
 
-                # Unpack: (priority, timestamp, event)
-                prio_item = await self.loop.run_in_executor(None, lambda: self.event_queue.get(timeout=0.1))
+                # Unpack: (priority, timestamp, event) or None on timeout
+                loop = self.loop
+                if loop is None:
+                    break
+                prio_item = await loop.run_in_executor(None, self._get_next_event, 0.1)
+                if prio_item is None:
+                    await asyncio.sleep(0.01)
+                    continue
                 priority, timestamp, event = prio_item
-                
-                # Reset error count on successful fetch
-                consecutive_errors = 0 
-                
+
                 # Context info
                 event_type = event.get("type", "UNKNOWN")
+                if event_type == "__BUS_STOP__":
+                    break
+
+                # Reset error count on successful fetch
+                consecutive_errors = 0
                 res_id = event["payload"].get("response_id") or "sys_evt"
 
                 # Latency Check
@@ -398,20 +542,22 @@ class AgentBus:
                        logging.getLogger("AGENT_BUS").warning(f"🛡️ Circuit Breaker Active: Dropping event '{event_type}'")
                     continue
 
-                handlers = self.subscribers.get(event_type, [])
+                with self._sub_lock:
+                    handlers = list(self.subscribers.get(event_type, []))
                 for handler, sender_filter in handlers:
                     # Check if Kernel is in Panic Mode (Only allow RECOVERY handlers)
                     curr_state = kernel_state.get_state()
                     if curr_state == SystemState.ERROR:
-                         if event_type not in ["SYSTEM_RECOVERING", "SYSTEM_READY", "RESET"]:
-                             continue # Drop everything else in panic mode
+                        if event_type not in ["SYSTEM_RECOVERING", "SYSTEM_READY", "RESET"]:
+                            continue
 
-                    # Apply Agent-to-Agent filter if requested
                     if sender_filter and event["payload"].get("_sender") != sender_filter:
                         continue
-                        
-                    # Execute synchronous handlers in a managed pool
-                    self.executor.submit(self._isolated_dispatch, handler, event["payload"], event_type)
+
+                    if inspect.iscoroutinefunction(handler):
+                        self._dispatch_async(handler, event["payload"], event_type)
+                    else:
+                        self.executor.submit(self._isolated_dispatch, handler, event["payload"], event_type)
 
             except queue.Empty:
                 # 🧊 SLEEP GUARD: Throttle the loop if idle
@@ -474,29 +620,68 @@ class AgentBus:
             self.event_queue.queue.clear()
         logger.warning("🧹 AgentBus Flushed.")
 
+    def _record_handler_failure(self, handler: Callable, event_type: str, exc: Exception):
+        handler_name = getattr(handler, "__name__", repr(handler))
+        logger.error(f"❌ Handler '{handler_name}' failed on '{event_type}': {exc}")
+        with self.failure_lock:
+            count = self.failure_tracker.get(event_type, 0) + 1
+            self.failure_tracker[event_type] = count
+            if count >= self.FAILURE_THRESHOLD and event_type not in self.circuit_breakers:
+                self.circuit_breakers.add(event_type)
+                logger.critical(
+                    f"🛑 CIRCUIT BREAKER TRIGGERED: Event '{event_type}' failed {count} times. Isolation mode active."
+                )
+                self._safe_transition("DEGRADED")
+
+    def _dispatch_async(self, handler: Callable, payload: Dict[str, Any], event_type: str):
+        """Executes an async coroutine handler safely on the bus event loop with isolation."""
+        if self._stopped or not self.loop or not self.loop.is_running():
+            return
+
+        async def _runner():
+            start_ts = time.time()
+            try:
+                await handler(payload)
+                elapsed = time.time() - start_ts
+                if elapsed > 1.0:
+                    handler_name = getattr(handler, "__name__", repr(handler))
+                    logger.warning(f"🐢 Async handler '{handler_name}' blocked for {elapsed:.2f}s on '{event_type}'")
+            except asyncio.CancelledError:
+                logger.debug("Async handler cancelled on '%s'.", event_type)
+                raise
+            except Exception as exc:
+                self._record_handler_failure(handler, event_type, exc)
+
+        fut = self.loop.create_task(_runner())
+        with self._tasks_lock:
+            self._pending_futures.add(fut)
+        fut.add_done_callback(lambda f: self._untrack_future(f))
+
+    def _untrack_future(self, fut):
+        with self._tasks_lock:
+            self._pending_futures.discard(fut)
+
     def _isolated_dispatch(self, handler: Callable, payload: Dict[str, Any], event_type: str):
-        """
-        Executes a single handler with exception isolation and timing monitor.
-        """
+        """Executes a synchronous handler with exception isolation and timing monitor."""
         start_ts = time.time()
         try:
-            handler(payload)
+            result = handler(payload)
+            # Safety net: if a sync wrapper returned a coroutine object, schedule it safely.
+            if inspect.iscoroutine(result):
+                if self.loop and self.loop.is_running() and not self._stopped:
+                    fut = asyncio.run_coroutine_threadsafe(result, self.loop)
+                    with self._tasks_lock:
+                        self._pending_futures.add(fut)
+                    fut.add_done_callback(lambda f: self._untrack_future(f))
+                else:
+                    result.close()
+                return
             elapsed = time.time() - start_ts
-            if elapsed > 1.0: # 1s block check
-                logger.warning(f"🐢 Handler '{handler.__name__}' blocked for {elapsed:.2f}s on '{event_type}'")
+            if elapsed > 1.0:
+                handler_name = getattr(handler, "__name__", repr(handler))
+                logger.warning(f"🐢 Handler '{handler_name}' blocked for {elapsed:.2f}s on '{event_type}'")
         except Exception as e:
-            logger.error(f"❌ Handler '{handler.__name__}' failed on '{event_type}': {e}")
-            
-            with self.failure_lock:
-                count = self.failure_tracker.get(event_type, 0) + 1
-                self.failure_tracker[event_type] = count
-                
-                if count >= self.FAILURE_THRESHOLD and event_type not in self.circuit_breakers:
-                    self.circuit_breakers.add(event_type)
-                    logger.critical(f"🛑 CIRCUIT BREAKER TRIGGERED: Event '{event_type}' failed {count} times. Isolation mode active.")
-                    
-                    # Notify Kernel to move to DEGRADED state
-                    self._safe_transition("DEGRADED")
+            self._record_handler_failure(handler, event_type, e)
 
 
     def _safe_transition(self, state_name: str):

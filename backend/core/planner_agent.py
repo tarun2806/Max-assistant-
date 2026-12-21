@@ -79,17 +79,22 @@ class PlannerAgent:
         self.bus.emit("PLAN_READY", {"dag": dag, "request_id": request_id})
 
     def handle_replan_request(self, payload: Dict[str, Any]):
-        if self.bus.loop:
+        if self.bus.loop and self.bus.loop.is_running():
             asyncio.run_coroutine_threadsafe(self._replan_neural(payload), self.bus.loop)
+        else:
+            logger.error("Planner: Bus event loop not available for REPLAN_REQUEST.")
 
     async def _replan_neural(self, payload: Dict[str, Any]):
         plan_id = payload.get("plan_id")
         failed_task_id = payload.get("failed_task_id")
         error_context = payload.get("error", "Unknown failure")
-        original_dag = payload.get("original_dag", {})
+        original_dag = payload.get("original_dag") or {}
+        if not isinstance(original_dag, dict):
+            original_dag = {}
+        tasks = original_dag.get("tasks") if isinstance(original_dag.get("tasks"), dict) else {}
         completed_tasks = payload.get("completed_tasks", [])
-        
-        failed_task = original_dag["tasks"].get(failed_task_id, {})
+
+        failed_task = tasks.get(failed_task_id, {}) if failed_task_id else {}
         
         import os
         os_context = f"""

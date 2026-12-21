@@ -123,14 +123,19 @@ class FileSkill:
 
     def handle_open(self, payload: Dict[str, Any]):
         path = payload.get("path")
-        if path:
-            try:
-                # 🛡️ Safe Execution
-                SecurityManager.execute_safe(["open", path])
-                self.bus.emit("SPEAK_REQUEST", {"text": f"Opening requested file, Sir."})
-            except Exception as e:
-                 logger.error(f"❌ Open Error: {e}")
-                 self.bus.emit("SPEAK_REQUEST", {"text": "I cannot open that file, Sir."})
+        if not path:
+            return
+        full_path = os.path.expanduser(path)
+        if not SecurityManager.validate_path(full_path, "read"):
+            logger.warning("Security Block: Denied open access to %s", full_path)
+            self.bus.emit("SPEAK_REQUEST", {"text": "Security protocols prevent me from opening that file, Sir."})
+            return
+        try:
+            SecurityManager.execute_safe(["open", full_path])
+            self.bus.emit("SPEAK_REQUEST", {"text": f"Opening requested file, Sir."})
+        except Exception as e:
+            logger.error(f"❌ Open Error: {e}")
+            self.bus.emit("SPEAK_REQUEST", {"text": "I cannot open that file, Sir."})
 
     def handle_print(self, payload: Dict[str, Any]):
         path = payload.get("path")

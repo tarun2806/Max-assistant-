@@ -187,9 +187,28 @@ class CommandAgent:
         match_groups = payload.get("match_groups", [])
         request_id = payload.get("request_id")
         if len(match_groups) >= 2:
-            app_name = match_groups[1]
+            app_name = str(match_groups[1]).strip()
+            from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+            perm = permission_manager.check(
+                PermissionAction(
+                    tool_id="command",
+                    action="close_app",
+                    risk_level=RiskLevel.HIGH,
+                    target=app_name,
+                    requires_confirmation=True,
+                ),
+                confirmation_token=payload.get("confirmation_token"),
+            )
+            if perm.decision != PermissionDecision.ALLOW:
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": f"Confirmation required before closing {app_name}, Sir.",
+                    "error": "confirmation_required",
+                    "confirmation_token": perm.confirmation_token,
+                    "request_id": request_id,
+                }, sender="command_agent")
+                return
             try:
-                # 🛡️ Safe Execution
+                # Safe Execution (requires bound confirmation token)
                 SecurityManager.execute_safe(["pkill", "-i", app_name])
                 msg = f"Successfully closed {app_name}, Sir."
                 logger.info(f"✅ App Closed: {app_name}")

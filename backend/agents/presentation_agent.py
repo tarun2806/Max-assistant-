@@ -142,7 +142,11 @@ class PresentationGenAgent:
                     p.text = point
                     p.level = 0
 
-        filename = f"{topic.replace(' ', '_')}_{int(asyncio.get_event_loop().time())}.pptx"
-        path = os.path.join(self.output_dir, filename)
+        safe_topic = os.path.basename(str(topic)).replace("..", "").replace(" ", "_").strip() or "presentation"
+        filename = f"{safe_topic}_{int(asyncio.get_event_loop().time())}.pptx"
+        output_root = os.path.realpath(self.output_dir)
+        path = os.path.realpath(os.path.join(output_root, filename))
+        if os.path.commonpath([path, output_root]) != output_root:
+            raise ValueError("Invalid presentation output path.")
         prs.save(path)
         return os.path.abspath(path)

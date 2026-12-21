@@ -42,7 +42,7 @@ class KernelStateManager:
     # Key: Current State -> Value: Set of allowed Next States
     VALID_TRANSITIONS = {
         SystemState.BOOTING: {SystemState.CONNECTING, SystemState.ERROR},
-        SystemState.CONNECTING: {SystemState.READY, SystemState.ERROR},
+        SystemState.CONNECTING: {SystemState.READY, SystemState.DEGRADED, SystemState.ERROR},
         SystemState.READY: {SystemState.IDLE, SystemState.THINKING, SystemState.EXECUTING, SystemState.DEGRADED, SystemState.ERROR, SystemState.SHUTTING_DOWN, SystemState.DIAGNOSTIC},
         SystemState.IDLE: {SystemState.THINKING, SystemState.EXECUTING, SystemState.DEGRADED, SystemState.ERROR, SystemState.SHUTTING_DOWN},
         SystemState.THINKING: {SystemState.EXECUTING, SystemState.READY, SystemState.IDLE, SystemState.DEGRADED, SystemState.ERROR},

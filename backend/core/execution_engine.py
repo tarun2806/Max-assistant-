@@ -1,11 +1,25 @@
 import logging
 import time
 import threading
+import uuid
+from enum import Enum
 from typing import Dict, Any, List, Set, Optional
 from core.agent_bus import AgentBus
+from core.capabilities import capability_manager
 from core.security_manager import SecurityManager
 
 logger = logging.getLogger("EXECUTION_ENGINE")
+
+
+class TaskState(str, Enum):
+    CREATED = "CREATED"
+    PLANNING = "PLANNING"
+    READY = "READY"
+    RUNNING = "RUNNING"
+    WAITING = "WAITING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 class ExecutionEngine:
     """
@@ -27,23 +41,33 @@ class ExecutionEngine:
     def _load_plan(self, payload: Dict[str, Any]):
         dag = payload.get("dag")
         request_id = payload.get("request_id")
-        if not dag: return
-        
-        plan_id = f"plan_{int(time.time())}"
-        
+        if not dag or not isinstance(dag, dict) or not isinstance(dag.get("tasks"), dict) or not dag["tasks"]:
+            logger.warning("ExecutionEngine: Rejected empty or invalid DAG.")
+            self.bus.emit("PLAN_FINALIZED", {
+                "plan_id": None,
+                "outcome": "invalid_plan",
+                "trace": [],
+                "request_id": request_id,
+            })
+            return
+
+        plan_id = f"plan_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        task_states = {tid: TaskState.CREATED for tid in dag["tasks"]}
+
         with self.lock:
             self.active_plans[plan_id] = {
                 "dag": dag,
+                "task_states": task_states,
                 "completed_tasks": set(),
                 "failed_tasks": set(),
-                "running_tasks": set(), # 🏃 Track active threads
-                "trace": [], # 📜 Audit Log
+                "running_tasks": set(),
+                "trace": [],
                 "request_id": request_id,
                 "replan_count": 0,
-                "status": "executing"
+                "status": "executing",
             }
-        
-        logger.info(f"⚙️ ExecutionEngine: New Plan '{plan_id}' initialized.")
+
+        logger.info("⚙️ ExecutionEngine: New Plan '%s' initialized (%d tasks).", plan_id, len(dag["tasks"]))
         self._trigger_eligible_tasks(plan_id)
 
     def _update_plan(self, payload: Dict[str, Any]):
@@ -101,22 +125,42 @@ class ExecutionEngine:
                             "error": "Security Policy Violation",
                             "timestamp": time.time()
                         })
-                        self._handle_stalled_plan_locked(plan_id) # Trigger stalled handler
                         continue
 
-                # 4. Dispatch (Parallel Safe)
+                # 4. Resolve target event via CapabilityManager first, then explicit EXECUTE_<AGENT> fallback
+                action_name = task_data.get("action", "")
+                agent_name = task_data.get("agent", "")
+                target_event = capability_manager.resolve_event(action_name)
+                if not target_event and agent_name:
+                    candidate_event = f"EXECUTE_{agent_name.upper()}"
+                    if candidate_event in self.bus.subscribers:
+                        target_event = candidate_event
+
+                if not target_event:
+                    logger.error("ExecutionEngine: Unknown capability/action '%s' for task %s.", action_name, task_id)
+                    plan["failed_tasks"].add(task_id)
+                    plan["task_states"][task_id] = TaskState.FAILED
+                    plan["last_error"] = f"Unknown capability: {action_name}"
+                    plan["trace"].append({
+                        "task_id": task_id,
+                        "status": "failed",
+                        "error": plan["last_error"],
+                        "timestamp": time.time(),
+                    })
+                    continue
+
+                # 5. Dispatch (Parallel Safe)
                 running.add(task_id)
-                target_event = f"EXECUTE_{task_data['agent'].upper()}"
-                
-                logger.info(f"🚀 ExecutionEngine: Dispatching {task_id} ({task_data['agent']})")
-                
-                # Emit asynchronously (Bus puts in queue)
+                plan["task_states"][task_id] = TaskState.RUNNING
+
+                logger.info("🚀 ExecutionEngine: Dispatching %s (%s -> %s)", task_id, action_name, target_event)
+
                 self.bus.emit(target_event, {
                     "plan_id": plan_id,
                     "task_id": task_id,
-                    "action": task_data["action"],
-                    "params": task_data["params"],
-                    "request_id": plan["request_id"]
+                    "action": action_name,
+                    "params": task_data.get("params", {}),
+                    "request_id": plan["request_id"],
                 })
                 
                 plan["trace"].append({
@@ -140,40 +184,43 @@ class ExecutionEngine:
         task_id = payload.get("task_id")
         status = payload.get("status", "success")
         
+        request_id = None
         with self.lock:
-            if plan_id not in self.active_plans: return
+            if plan_id not in self.active_plans:
+                return
             plan = self.active_plans[plan_id]
-            
-            # Update State
+            request_id = plan.get("request_id")
             if task_id in plan["running_tasks"]:
                 plan["running_tasks"].remove(task_id)
-            
-            # Update Trace
             for entry in reversed(plan["trace"]):
                 if entry["task_id"] == task_id and entry["status"] == "started":
                     entry["status"] = status
                     entry["duration"] = time.time() - entry["timestamp"]
                     entry["result"] = str(payload.get("result"))[:100]
                     break
-        
-        # 📝 Emit Observation
+
         self.bus.emit("STEP_RESULT", {
             "plan_id": plan_id,
             "task_id": task_id,
             "status": status,
             "result": payload.get("result"),
-            "request_id": plan.get("request_id")
+            "error": payload.get("error"),
+            "request_id": request_id,
         })
 
         with self.lock:
+            plan = self.active_plans.get(plan_id)
+            if not plan:
+                return
             if status == "success":
                 plan["completed_tasks"].add(task_id)
+                plan["task_states"][task_id] = TaskState.COMPLETED
             else:
-                logger.warning(f"⚠️ Task {task_id} failed in plan {plan_id}.")
+                logger.warning("⚠️ Task %s failed in plan %s.", task_id, plan_id)
                 plan["failed_tasks"].add(task_id)
+                plan["task_states"][task_id] = TaskState.FAILED
                 plan["last_error"] = payload.get("error", "Unknown failure")
 
-        # Trigger next wave
         self._trigger_eligible_tasks(plan_id)
 
     def _handle_stalled_plan_locked(self, plan_id: str):
@@ -182,6 +229,8 @@ class ExecutionEngine:
         # Defensive programming: active_plans check
         if plan_id not in self.active_plans: return
         plan = self.active_plans[plan_id]
+        if plan["status"] == "paused":
+            return
         
         if plan["replan_count"] < self.MAX_REPLANS:
             plan["status"] = "paused"
@@ -192,9 +241,10 @@ class ExecutionEngine:
             self.bus.emit("REPLAN_REQUEST", {
                 "plan_id": plan_id,
                 "failed_task_id": failed_task_id,
+                "original_dag": plan["dag"],
                 "completed_tasks": list(plan["completed_tasks"]),
                 "error": plan.get("last_error"),
-                "request_id": plan["request_id"]
+                "request_id": plan["request_id"],
             })
         else:
             self._finalize_plan_locked(plan_id, "aborted")

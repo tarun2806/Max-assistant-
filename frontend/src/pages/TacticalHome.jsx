@@ -24,10 +24,12 @@ const getApiBaseUrl = () => {
 };
 
 const API_BASE_URL = getApiBaseUrl();
-const AUTH_TOKEN = "max_secure_v4_2026";
-const WS_URL = `${API_BASE_URL.replace('http', 'ws')}/ws?token=${AUTH_TOKEN}`;
+const AUTH_TOKEN = import.meta.env.VITE_MAX_ACCESS_TOKEN || "";
+const WS_URL = `${API_BASE_URL.replace('http', 'ws')}/ws`;
 const HEALTH_URL = `${API_BASE_URL}/status`;
-axios.defaults.headers.common['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+if (AUTH_TOKEN) {
+    axios.defaults.headers.common['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+}
 
 const TacticalHome = () => {
   const { state, updateKernelState } = useAssistantState();

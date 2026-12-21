@@ -18,10 +18,16 @@ class TelemetryAgent:
         self.running = False
 
     def start(self):
+        if self.running:
+            return self
         self.running = True
         import threading
-        threading.Thread(target=self._poll_loop, daemon=True).start()
+        threading.Thread(target=self._poll_loop, name="TelemetryPoll", daemon=True).start()
         logger.info("📊 TelemetryAgent: Polling active.")
+        return self
+
+    def stop(self):
+        self.running = False
 
     def _poll_loop(self):
         from core.kernel_state import kernel_state, SystemState

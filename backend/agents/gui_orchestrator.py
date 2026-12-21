@@ -211,7 +211,27 @@ class GUIOrchestrator:
         
         if not search_text:
             return
-        
+
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="gui_orchestrator",
+                action="find_and_click",
+                risk_level=RiskLevel.HIGH,
+                target=str(search_text),
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"User confirmation is required before clicking '{search_text}'.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            return
+
         try:
             # Step 1: Screenshot
             screenshot_path = self._take_screenshot()
@@ -256,7 +276,29 @@ class GUIOrchestrator:
         
         if not field_name or not text_to_type:
             return
-        
+
+        import hashlib
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        digest = hashlib.sha256(str(text_to_type).encode("utf-8")).hexdigest()[:12]
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="gui_orchestrator",
+                action="find_and_type",
+                risk_level=RiskLevel.HIGH,
+                target=f"{field_name}:{digest}",
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"User confirmation is required before typing into '{field_name}'.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            return
+
         try:
             # Screenshot and OCR
             screenshot_path = self._take_screenshot()
@@ -368,8 +410,30 @@ class GUIOrchestrator:
         message = payload.get("message")
         request_id = payload.get("request_id")
         
-        logger.info(f"📨 GUI Sending Message: '{message}' to {recipient} on {app}")
-        
+        logger.info(f"📨 GUI Sending Message: to {recipient} on {app} (length={len(str(message or ''))})")
+
+        import hashlib
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        msg_digest = hashlib.sha256(str(message or "").encode("utf-8")).hexdigest()[:12]
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="gui_orchestrator",
+                action="send_message",
+                risk_level=RiskLevel.CRITICAL,
+                target=f"{app}:{recipient}:{msg_digest}",
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"Explicit user confirmation is required before sending a message to {recipient} on {app}.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            return
+
         try:
             # 1. Open App
             self.bus.emit("OPEN_APP_REQUEST", {"app": app})
@@ -451,6 +515,26 @@ class GUIOrchestrator:
         app = payload.get("app")
         request_id = payload.get("request_id")
         
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="gui_orchestrator",
+                action="create_project",
+                risk_level=RiskLevel.HIGH,
+                target=str(app),
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"Explicit user confirmation is required before creating a project in {app}.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            return
+
         try:
              # 1. Open App
             self.bus.emit("OPEN_APP_REQUEST", {"app": app})

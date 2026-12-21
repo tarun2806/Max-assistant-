@@ -3,6 +3,7 @@ import os
 from typing import Dict, Any, List
 from pptx import Presentation
 from core.agent_bus import AgentBus
+from core.security_manager import SecurityManager
 
 from core.capabilities import capability_manager
 
@@ -27,9 +28,20 @@ class PresentationSkill:
 
     def handle_create_pptx(self, payload: Dict[str, Any]):
         title = payload.get("title", "Presentation")
+        safe_title = os.path.basename(str(title)).replace("..", "").strip() or "Presentation"
         slides = payload.get("slides", [])
-        output_path = payload.get("output_path", os.path.expanduser(f"~/Desktop/{title}.pptx"))
+        raw_output_path = payload.get("output_path", os.path.expanduser(f"~/Desktop/{safe_title}.pptx"))
+        output_path = os.path.expanduser(str(raw_output_path))
         request_id = payload.get("request_id")
+
+        if not SecurityManager.validate_path(output_path, "write"):
+            logger.warning("Security Block: Denied presentation write to %s", output_path)
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Security protocols prevent me from saving a presentation to that location, Sir.",
+                "error": "access_denied",
+                "request_id": request_id
+            })
+            return
 
         if not slides:
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {

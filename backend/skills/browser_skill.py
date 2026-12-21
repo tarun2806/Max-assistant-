@@ -18,17 +18,28 @@ class BrowserSkill:
 
     def handle_open_url(self, payload: Dict[str, Any]):
         url = payload.get("url")
-        if not url: return
-        
-        # Ensure url has protocol
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
-            
-        logger.info(f"🌐 Browser: Opening URL -> {url}")
-        webbrowser.open(url)
-        
+        if not url:
+            return
+        raw_url = str(url).strip()
+        parsed = urllib.parse.urlparse(raw_url)
+        if not parsed.scheme:
+            raw_url = "https://" + raw_url
+            parsed = urllib.parse.urlparse(raw_url)
+
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            logger.warning("BrowserSkill: Rejected unsafe URL scheme '%s'.", parsed.scheme)
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Only http and https URLs are permitted, Sir.",
+                "error": "invalid_url_scheme",
+                "request_id": payload.get("request_id")
+            })
+            return
+
+        logger.info("Browser: Opening URL -> %s", raw_url)
+        webbrowser.open(raw_url)
+
         self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-            "text": f"Redirecting to {url}, Sir.",
+            "text": f"Redirecting to {raw_url}, Sir.",
             "request_id": payload.get("request_id")
         })
 

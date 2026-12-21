@@ -2,6 +2,7 @@ import logging
 import os
 from typing import Dict, Any
 from core.agent_bus import AgentBus
+from core.security_manager import SecurityManager
 
 from core.capabilities import capability_manager
 
@@ -35,14 +36,29 @@ class OCRSkill:
 
     def handle_ocr(self, payload: Dict[str, Any]):
         image_path = payload.get("image_path")
-        if not image_path or not os.path.exists(image_path):
+        request_id = payload.get("request_id")
+        if not image_path:
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                 "text": "I couldn't find the image to process, Sir.",
-                "request_id": payload.get("request_id")
+                "request_id": request_id
             })
             return
-
-        request_id = payload.get("request_id")
+        full_path = os.path.expanduser(str(image_path))
+        if not SecurityManager.validate_path(full_path, "read"):
+            logger.warning("Security Block: Denied OCR read access to %s", full_path)
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Security protocols prevent me from reading that image path, Sir.",
+                "error": "access_denied",
+                "request_id": request_id
+            })
+            return
+        if not os.path.exists(full_path):
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "I couldn't find the image to process, Sir.",
+                "request_id": request_id
+            })
+            return
+        image_path = full_path
         logger.info(f"👁️ OCR: Processing {image_path}")
 
         if not HAS_NATIVE_VISION:

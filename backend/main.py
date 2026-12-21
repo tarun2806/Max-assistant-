@@ -4,10 +4,13 @@ import threading
 import os
 import sys
 
-# Ensure backend root is in path
-sys.path.append(os.path.join(os.getcwd(), 'backend'))
+# Ensure backend root is in path (anchored to __file__, never cwd)
+_BACKEND_PATH = os.path.dirname(os.path.abspath(__file__))
+if _BACKEND_PATH not in sys.path:
+    sys.path.append(_BACKEND_PATH)
 
 from core.orchestrator import Orchestrator
+from core.config import BACKEND_DIR, load_settings
 from api.http_server import app
 from core.llm_orchestrator import LLMOrchestrator
 from core.kernel_state import kernel_state, SystemState
@@ -15,6 +18,40 @@ import uvicorn
 
 # Global Nervous System
 orchestrator = Orchestrator()
+
+def finalize_boot_state(failed_required, failed_optional, instances, bus, state_mgr=kernel_state):
+    """
+    Deterministically computes and applies boot state.
+    Cleans up already-started resources (e.g. telemetry) if a required agent fails.
+    """
+    logger = logging.getLogger("SWARM_INIT")
+    if failed_required:
+        logger.critical("Boot failed for required agents: %s", failed_required)
+        telemetry = instances.get("telemetry")
+        if telemetry is not None and hasattr(telemetry, "stop"):
+            try:
+                telemetry.stop()
+            except Exception as exc:
+                logger.warning("Cleanup error stopping telemetry after boot failure: %s", exc)
+        state_mgr.set_state(SystemState.ERROR)
+        bus.emit(
+            "SYSTEM_ERROR",
+            {"message": f"Required agent failures: {[n for n, _ in failed_required]}", "fatal": True},
+            sender="kernel",
+        )
+        return SystemState.ERROR
+
+    if failed_optional:
+        logger.warning("MAX OS started in DEGRADED mode; optional failures: %s", [n for n, _ in failed_optional])
+        state_mgr.set_state(SystemState.DEGRADED)
+        bus.emit("SYSTEM_BOOT", {"status": "degraded", "version": "v4.2"}, sender="kernel")
+        return SystemState.DEGRADED
+
+    state_mgr.set_state(SystemState.READY)
+    bus.emit("SYSTEM_BOOT", {"status": "online", "version": "v4.2"}, sender="kernel")
+    logger.info("✨ MAX OS: Critical Systems Online. Neural fabric stabilized.")
+    return SystemState.READY
+
 
 def initialize_swarm():
     """
@@ -51,13 +88,14 @@ def initialize_swarm():
         
         def init_agent(name, factory_func):
             try:
-                factory_func()
+                instance = factory_func()
                 logger.info(f"✨ Agent Online: {name}")
                 readiness_tracker.add(name)
-                # Emit discrete readiness for granular UI updates if needed
                 bus.emit("AGENT_READY", {"agent": name}, sender="kernel")
+                return name, instance, None
             except Exception as e:
                 logger.error(f"❌ Agent Failure [{name}]: {e}")
+                return name, None, str(e)
 
         # Imports must remain here or be globally available
         from agents.cognition_agent import CognitionAgent
@@ -105,27 +143,39 @@ def initialize_swarm():
             )
         }
 
+        required_agents = {"cognition", "command", "memory", "tts"}
+        failed_required = []
+        failed_optional = []
+        instances = {}
+
         # Initialize critical swarm in parallel
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = [executor.submit(init_agent, name, func) for name, func in critical_agents.items()]
             for future in futures:
-                future.result() # Wait for criticals to ensure stability before READY
-        
+                name, instance, err = future.result()
+                if err is not None:
+                    if name in required_agents:
+                        failed_required.append((name, err))
+                    else:
+                        failed_optional.append((name, err))
+                else:
+                    instances[name] = instance
+
         # 3. Initialize Workflow Engine
         workflow_engine.load_workflows()
         bus.emit("WORKFLOW_ENGINE_READY", {"count": len(workflow_engine.workflows)})
-        
-        # Store agents for clean shutdown if needed
-        # (This is a simplified registry for this v4.2 implementation)
-        app.state.telemetry = next((v for k,v in critical_agents.items() if k == "telemetry"), None)
-        
+
+        # Store actual TelemetryAgent instance (never a lambda)
+        app.state.telemetry = instances.get("telemetry")
+
         # 4. Boot Orchestrator
         orchestrator.start()
-        
-        # BOOT PHASE 3: READY - Critical Systems Online
-        kernel_state.set_state(SystemState.READY)
-        bus.emit("SYSTEM_BOOT", {"status": "online", "version": "v4.2"}, sender="kernel")
-        logger.info("✨ MAX OS: Critical Systems Online. Neural fabric stabilized.")
+
+        # BOOT PHASE 3: Report accurate state (never READY if required agent failed)
+        final_state = finalize_boot_state(failed_required, failed_optional, instances, bus, kernel_state)
+        if final_state == SystemState.ERROR:
+            app.state.telemetry = None
+            return
 
         # 5. Lazy Load Heavy Modules (ListenerAgent / Whisper)
         def lazy_load_listener():
@@ -177,7 +227,12 @@ async def lifespan(app: FastAPI):
         kernel_state.set_state(SystemState.SHUTTING_DOWN)
     except: pass
     
-    # 2. Stop Vision (Camera release etc)
+    # 2. Stop Telemetry & Vision (Camera release etc)
+    try:
+        if getattr(app.state, "telemetry", None) and hasattr(app.state.telemetry, "stop"):
+            app.state.telemetry.stop()
+    except Exception:
+        pass
     try:
         orchestrator.bus.emit("STOP_VISION", {}, sender="kernel")
     except: pass
@@ -204,14 +259,16 @@ if __name__ == "__main__":
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     )
     
-    # Launch API Bridge immediately
-    port = int(os.getenv("PORT", 8000))
+    # Validate mandatory configuration before binding
+    settings = load_settings()
+    settings.validate(require_auth=True)
+
     logger = logging.getLogger("MAIN")
-    logger.info(f"🌐 MAX OS API Gateway launching on port {port}")
-    
+    logger.info("MAX OS API Gateway launching on %s:%s (%s)", settings.host, settings.port, settings.environment.value)
+
     # Start the bus basic loop before uvicorn (minimal block)
-    orchestrator.bus.start() 
+    orchestrator.bus.start()
     if not orchestrator.bus.wait_for_loop():
         logger.error("❌ Neural Loop failed to stabilize. System may be unresponsive.")
-    
-    uvicorn.run(app, host="0.0.0.0", port=port)
+
+    uvicorn.run(app, host=settings.host, port=settings.port)
