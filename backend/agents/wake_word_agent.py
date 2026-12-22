@@ -1,49 +1,53 @@
 """
-Wake Word Detection Agent - Abstracted to prevent import errors if PyAudio is missing
+Legacy WakeWordDetector wrapper — now backed by genuine local VoiceActivityDetector
+(for audio activity monitoring) and optional WakeWordEngine (for phrase detection).
+Energy thresholds are NOT misrepresented as "Hey MAX" keyword detection.
 """
-import struct
-import math
-import time
 import logging
-from typing import Callable
+import time
+from typing import Callable, Optional
+
+from core.voice.vad import VADConfig, VADEvent, VoiceActivityDetector, compute_rms_int16
 
 logger = logging.getLogger("WAKE_WORD")
 
+
 class WakeWordDetector:
-    def __init__(self, keyword: str = "hey max", on_wake: Callable = None):
-        self.keyword = keyword 
+    def __init__(
+        self,
+        keyword: str = "hey max",
+        on_wake: Optional[Callable] = None,
+        bus=None,
+        energy_threshold: float = 3000.0,
+    ):
+        self.keyword = keyword
         self.on_wake = on_wake
+        self.bus = bus
         self.running = False
         self.audio = None
         self.stream = None
         self.pyaudio = None
-        
-        # Energy Thresholds
-        self.THRESHOLD = 3000
+        self.THRESHOLD = energy_threshold
         self.CHUNK = 1024
         self.RATE = 16000
-        
+        self.vad = VoiceActivityDetector(
+            VADConfig(sample_rate=self.RATE, energy_threshold=self.THRESHOLD)
+        )
+
         try:
             import pyaudio
             self.pyaudio = pyaudio
         except ImportError:
-            logger.warning("⚠️ PyAudio not installed. Voice detection disabled.")
+            logger.warning("PyAudio not installed. Voice detection disabled.")
 
-    def _get_rms(self, block):
-        """Calculate Root Mean Square amplitude"""
-        count = len(block) / 2
-        format = "%dh" % (len(block) / 2)
-        shorts = struct.unpack(format, block)
-        sum_squares = 0.0
-        for sample in shorts:
-            n = sample * 1.0
-            sum_squares += n * n
-        return math.sqrt(sum_squares / count)
+    def _get_rms(self, block: bytes) -> float:
+        """Calculates RMS amplitude safely for PCM16 frames."""
+        return compute_rms_int16(block)
 
     def start(self):
-        """Start listening for sound energy"""
+        """Starts audio activity monitoring loop with proper bus guard and cleanup."""
         if not self.pyaudio:
-            logger.error("❌ Cannot start VAD: PyAudio missing")
+            logger.error("Cannot start audio listener: PyAudio missing.")
             return
 
         self.running = True
@@ -54,43 +58,48 @@ class WakeWordDetector:
                 channels=1,
                 rate=self.RATE,
                 input=True,
-                frames_per_buffer=self.CHUNK
+                frames_per_buffer=self.CHUNK,
             )
-            
-            logger.info(f"🎧 VAD Listener started (Threshold: {self.THRESHOLD})")
-            
-            self.last_level_emit = 0
-            
+
+            last_level_emit = 0.0
             while self.running:
                 try:
-                    from core.kernel_state import kernel_state, SystemState
+                    from core.kernel_state import SystemState, kernel_state
+
                     block = self.stream.read(self.CHUNK, exception_on_overflow=False)
                     rms = self._get_rms(block)
-                    
-                    # 🛡️ Throttled Audio Level Emission (Backpressure at source)
-                    current_time = time.time()
-                    if current_time - self.last_level_emit > 0.05: # 20Hz max
-                        # Suppress in DEGRADED mode to save bandwidth
+                    now = time.time()
+                    if self.bus is not None and (now - last_level_emit) > 0.05:
                         if kernel_state.get_state() != SystemState.DEGRADED:
-                            self.bus.emit("AUDIO_LEVEL", {"level": int(rms)}, priority=20) # Low priority
-                        self.last_level_emit = current_time
+                            self.bus.emit("AUDIO_LEVEL", {"level": int(rms)}, priority=20)
+                        last_level_emit = now
 
-                    if rms > self.THRESHOLD:
-                        logger.info(f"🔊 Sound detected (Energy: {int(rms)})")
-                        if self.on_wake:
-                            self.on_wake()
-                            time.sleep(1) 
+                    event = self.vad.process_frame(block)
+                    if event == VADEvent.SPEECH_START and self.on_wake:
+                        self.on_wake()
                 except Exception as e:
-                    logger.error(f"Stream read error: {e}")
+                    logger.error("Stream read error: %s", e)
                     time.sleep(0.1)
-                    
-            self.stream.stop_stream()
-            self.stream.close()
-            self.audio.terminate()
-            
         except Exception as e:
-            logger.error(f"❌ VAD Init Failed: {e}")
+            logger.error("Audio listener init failed: %s", e)
             self.running = False
-    
+        finally:
+            self._cleanup()
+
+    def _cleanup(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop_stream()
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+        if self.audio is not None:
+            try:
+                self.audio.terminate()
+            except Exception:
+                pass
+            self.audio = None
+
     def stop(self):
         self.running = False

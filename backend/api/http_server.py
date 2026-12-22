@@ -179,6 +179,7 @@ class NeuralBridge:
             "RESPONSE_START", "RESPONSE_STREAM", "INTERACTION_FINAL",
             "TELEMETRY_UPDATE", "AGENT_STATUS", "SYSTEM_ERROR",
             "UI_TEXT", "AGENT_READY", "AUDIO_LEVEL", "VISION_CAPTURE_REQUEST",
+            "VOICE_STATE",
         ]
 
         for etype in events_to_bridge:
@@ -260,6 +261,7 @@ app.add_middleware(
 class CommandRequest(BaseModel):
     text: str
     context: dict = {}
+    session_id: Optional[str] = None
 
 
 class VisionRequest(BaseModel):
@@ -277,12 +279,19 @@ async def issue_ws_ticket():
 
 @app.post("/input", dependencies=[Depends(verify_token)])
 async def receive_text(request: CommandRequest):
-    """Entry point for text commands."""
+    """Entry point for text commands. Uses an isolated ephemeral session if none supplied."""
+    from core.conversation_context import conversation_context
+
+    session_id = conversation_context.resolve_session_id(request.session_id)
     logger.info("API: Received text command (length=%d)", len(request.text))
 
     result = await bus.request(
         "TEXT_INPUT",
-        {"text": request.text, "context": request.context},
+        {
+            "text": request.text,
+            "context": request.context,
+            "session_id": session_id,
+        },
         response_type="INTERACTION_FINAL",
         timeout=45.0,
     )
@@ -292,8 +301,9 @@ async def receive_text(request: CommandRequest):
             "status": "ok",
             "response": result.get("text"),
             "response_id": result.get("request_id"),
+            "session_id": session_id,
         }
-    return {"status": "ok", "response": "Task dispatched, Sir."}
+    return {"status": "ok", "response": "Task dispatched, Sir.", "session_id": session_id}
 
 
 @app.post("/vision", dependencies=[Depends(verify_token)])
@@ -419,6 +429,49 @@ async def get_system_stats():
     return latest_telemetry
 
 
+@app.get("/voice/status", dependencies=[Depends(verify_token)])
+async def get_voice_status():
+    """Authenticated snapshot of the authoritative VoiceSessionController."""
+    controller = getattr(app.state, "voice_session", None)
+    if controller is None:
+        return {"available": False, "state": "IDLE", "muted": False, "reason": "Voice controller not initialized."}
+    return {"available": True, **controller.snapshot()}
+
+
+class VoiceMuteRequest(BaseModel):
+    muted: bool
+
+
+@app.post("/voice/mute", dependencies=[Depends(verify_token)])
+async def set_voice_mute(request: VoiceMuteRequest):
+    controller = getattr(app.state, "voice_session", None)
+    if controller is None:
+        raise HTTPException(status_code=503, detail="Voice controller not initialized.")
+    controller.set_muted(request.muted)
+    return {"status": "ok", **controller.snapshot()}
+
+
+@app.post("/voice/stop", dependencies=[Depends(verify_token)])
+async def stop_voice():
+    pipeline = getattr(app.state, "audio_pipeline", None)
+    if pipeline is not None and hasattr(pipeline, "stop"):
+        pipeline.stop()
+    controller = getattr(app.state, "voice_session", None)
+    if controller is None:
+        raise HTTPException(status_code=503, detail="Voice controller not initialized.")
+    controller.stop()
+    return {"status": "ok", **controller.snapshot()}
+
+
+@app.post("/voice/interrupt", dependencies=[Depends(verify_token)])
+async def interrupt_voice():
+    controller = getattr(app.state, "voice_session", None)
+    if controller is None:
+        raise HTTPException(status_code=503, detail="Voice controller not initialized.")
+    controller.interrupt(reason="api_interrupt")
+    return {"status": "ok", **controller.snapshot()}
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, ticket: str = Query(None)):
     """WebSocket authenticated via short-lived, single-use ticket (no reusable token in URL)."""
@@ -432,9 +485,40 @@ async def websocket_endpoint(websocket: WebSocket, ticket: str = Query(None)):
         "payload": {"status": kernel_state.get_state().value},
     }))
 
+    from core.conversation_context import conversation_context
+
+    ws_session_id = conversation_context.new_ephemeral_session_id()
+
     try:
         while True:
-            await websocket.receive_text()
+            raw_msg = await websocket.receive_text()
+            try:
+                data = json.loads(raw_msg)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            msg_type = data.get("type")
+            if msg_type in ("input", "TEXT_INPUT") and isinstance(data.get("text"), str) and data["text"].strip():
+                raw_sid = data.get("session_id")
+                session_id = (
+                    raw_sid.strip()
+                    if conversation_context.is_valid_session_id(raw_sid)
+                    else ws_session_id
+                )
+                context = data.get("context") if isinstance(data.get("context"), dict) else {}
+                result = await bus.request(
+                    "TEXT_INPUT",
+                    {"text": data["text"], "context": context, "session_id": session_id},
+                    response_type="INTERACTION_FINAL",
+                    timeout=45.0,
+                )
+                if result:
+                    await websocket.send_text(json.dumps({
+                        "type": "INTERACTION_FINAL",
+                        "payload": {"text": result.get("text"), "session_id": session_id},
+                        "request_id": result.get("request_id"),
+                    }))
     except WebSocketDisconnect:
         manager.disconnect(websocket)
         logger.info("API: Client disconnected. Stopping all output.")

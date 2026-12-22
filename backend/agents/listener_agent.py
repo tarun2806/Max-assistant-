@@ -96,37 +96,28 @@ class ListenerAgent:
                 
                 # Extract chunk using ffmpeg (very fast)
                 chunk_path = f"{path}_chunk_{current_start}.wav"
-                subprocess.run([
-                    "ffmpeg", "-y", "-ss", str(current_start), "-t", str(window_size),
-                    "-i", path, "-ar", "16000", "-ac", "1", chunk_path
-                ], check=False, capture_output=True)
-                
-                # Transcribe the small window
-                chunk_text = self.stt.transcribe(chunk_path).strip()
-                
-                if chunk_text:
-                    # Deduplication Simple: Append new words not in the tail of full_transcript
-                    # For a basic v4.0 implementation, we use a simple set-based approach or 
-                    # just verify if the chunk_text adds new info.
-                    if chunk_text.lower() not in full_transcript.lower():
-                        if not full_transcript:
-                            full_transcript = chunk_text
-                        else:
-                            # Merge logic: if chunk starts with end of full_transcript, trim it.
-                            # For a basic v4.0 implementation, we use a simple set-based approach or 
-                            # just verify if the chunk_text adds new info.
-                            full_transcript += " " + chunk_text
-                        
-                        # Emit Partial
-                        self.bus.emit("PARTIAL_TRANSCRIPT", {
-                            "text": full_transcript,
-                            "request_id": request_id
-                        })
-                        self.bus.emit("UI_TEXT", {"text": f"Heard: {full_transcript}..."})
+                try:
+                    subprocess.run([
+                        "ffmpeg", "-y", "-ss", str(current_start), "-t", str(window_size),
+                        "-i", path, "-ar", "16000", "-ac", "1", chunk_path
+                    ], check=False, capture_output=True, timeout=15)
 
-                # Cleanup chunk
-                if os.path.exists(chunk_path): os.remove(chunk_path)
-                
+                    chunk_text = self.stt.transcribe(chunk_path).strip()
+                    if chunk_text:
+                        if chunk_text.lower() not in full_transcript.lower():
+                            full_transcript = f"{full_transcript} {chunk_text}".strip()
+                            self.bus.emit("PARTIAL_TRANSCRIPT", {
+                                "text": full_transcript,
+                                "request_id": request_id
+                            })
+                            self.bus.emit("UI_TEXT", {"text": f"Heard: {full_transcript}..."})
+                finally:
+                    if os.path.exists(chunk_path):
+                        try:
+                            os.remove(chunk_path)
+                        except OSError:
+                            pass
+
                 current_start += step_size
 
             # 2. FINALIZATION / COGNITIVE HANDOFF
@@ -149,10 +140,14 @@ class ListenerAgent:
             logger.info("🛑 Listener: Stopping stream (Reflex Intercept).")
             self.is_processing = False
 
+    def stop(self):
+        self.is_processing = False
+        self.stt.unload_model()
+
     def heartbeat(self):
-        # 💤 RESOURCE GUARD: Unload Whisper if idle > 5 minutes
-        if time.time() - self.last_audio_time > 300:
-            logger.info("💤 Listener: Unloading STT model due to inactivity.")
+        # RESOURCE GUARD: Unload Whisper only when idle > 5 min and NOT actively processing
+        if not self.is_processing and (time.time() - self.last_audio_time > 300):
+            logger.info("Listener: Unloading STT model due to inactivity.")
             self.stt.unload_model()
-            
+
         self.bus.emit("AGENT_HEARTBEAT", {"agent": "listener_agent"})

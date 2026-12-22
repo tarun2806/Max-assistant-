@@ -118,12 +118,14 @@ class CognitionAgent:
                         task.cancel()
                 self.active_tasks.clear()
         
-        # Create and store the new task
+        # Create and store the new task safely on the bus loop
         task_name = f"cognition_{'bg' if is_background else 'fg'}_{request_id}"
-        new_task = self.bus.loop.create_task(self._think(payload), name=task_name)
-        
-        self.active_tasks[request_id] = new_task
-        new_task.add_done_callback(lambda t: self.active_tasks.pop(request_id, None))
+        if not self.bus.loop or not self.bus.loop.is_running():
+            logger.warning("CognitionAgent: Bus loop unavailable; cannot schedule task.")
+            return
+        future = asyncio.run_coroutine_threadsafe(self._think(payload), self.bus.loop)
+        self.active_tasks[request_id] = future
+        future.add_done_callback(lambda t: self.active_tasks.pop(request_id, None))
         
         if not is_background:
             self.last_request_time = current_time
@@ -135,8 +137,11 @@ class CognitionAgent:
         text = payload.get("text", "").lower()
         if "hard reset" in text or "clear memory" in text:
             logger.info("🗑️ Neural Purge Triggered: Flushing context.")
+            from core.conversation_context import conversation_context
+            session_id = payload.get("session_id") or (payload.get("context") or {}).get("session_id")
+            conversation_context.clear_session(session_id)
             self.latest_vision_signal = None
-            self.acknowledged_summaries = []
+            self.acknowledged_summaries = set()
             # We also tell the MemoryAgent to clear STM by sending a special update
             self.bus.emit("STM_UPDATE", {"role": "system", "content": "CLEAR_CONTEXT_ALL"})
             
@@ -334,112 +339,87 @@ class CognitionAgent:
             full_response = ""
             
             # Stream the response with extra semantic context
-            async for chunk in self.llm.generate_stream(prompt, context, extra_context=full_context_str):
+            from core.conversation_context import conversation_context
+            session_id = payload.get("session_id") or (payload.get("context") or {}).get("session_id")
+            session_history = conversation_context.get_context(session_id)
+            effective_context = session_history if session_history else context
+
+            async for chunk in self.llm.generate_stream(prompt, effective_context, extra_context=full_context_str):
                 full_response += chunk
                 self.bus.emit("RESPONSE_STREAM", {"chunk": chunk, "request_id": request_id}, sender="cognition_agent")
-            
-            # 🧠 NEURAL MEMORY ANALYSIS (Explicit Side-Effect)
-            # We assume the response logic was pure. Now we reflect to see if we learned anything.
-            # This decouples speaking from remembering.
-            clean_response = full_response
-            
-            if len(prompt) > 10: # Only analyze substantial inputs
-                self.bus.loop.create_task(
-                    self._analyze_memory_consequences(prompt, clean_response, request_id)
+
+            clean_response = full_response.strip()
+            if not clean_response:
+                raise RuntimeError("Model provider returned an empty response.")
+
+            conversation_context.append_turn(session_id, "user", prompt)
+            conversation_context.append_turn(session_id, "assistant", clean_response)
+
+            if len(prompt) > 10 and self.bus.loop and self.bus.loop.is_running():
+                asyncio.run_coroutine_threadsafe(
+                    self._analyze_memory_consequences(prompt, clean_response, request_id),
+                    self.bus.loop,
                 )
 
-            # Fallback: If for some reason response is empty (shouldn't be)
-            if not clean_response and full_response:
-                 clean_response = full_response
-
-            # 🧠 SMART FILE AUTO-SAVE: If prompt mentions writing to a file, save the generated content
-            import re
-            import os
-            from core.security_manager import SecurityManager
-            file_keywords = ['write to', 'save to', 'create file', 'write a summary to']
-            if any(kw in prompt.lower() for kw in file_keywords):
-                # Extract file path using regex
-                path_match = re.search(r'(?:to|called?)\s+([\/\w\-\.]+\.txt)', prompt, re.IGNORECASE)
-                if path_match:
-                    filename = path_match.group(1)
-                    # If just a filename, assume Desktop
-                    if '/' not in filename:
-                        full_path = os.path.join(os.path.expanduser('~/Desktop'), filename)
-                    else:
-                        full_path = os.path.expanduser(filename)
-
-                    if not SecurityManager.validate_path(full_path, "write"):
-                        logger.warning("🧠 Smart Save blocked by security policy: %s", full_path)
-                    else:
-                        logger.info(f"🧠 Smart Save: Auto-saving generated content to {full_path}")
-
-                        # Emit file creation event
-                        self.bus.emit("FILE_CREATE_REQUEST", {
-                            "path": full_path,
-                            "content": clean_response,
-                            "request_id": request_id
-                        })
-
-            # Finalize response
-
-            # Finalize response
+            # Finalize response (no unconfirmed regex auto-save side-effects)
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                 "text": clean_response,
                 "request_id": request_id
             }, sender="cognition_agent")
-            
-            # RULE: Confirm achievement to Execution Engine
-            self.bus.emit("TASK_COMPLETED", {
-                "plan_id": payload.get("plan_id"),
-                "task_id": payload.get("task_id"),
-                "status": "success",
-                "request_id": request_id
-            })
+
+            # Single TASK_COMPLETED emitted on success
+            if payload.get("plan_id"):
+                self.bus.emit("TASK_COMPLETED", {
+                    "plan_id": payload.get("plan_id"),
+                    "task_id": payload.get("task_id"),
+                    "status": "success",
+                    "request_id": request_id
+                })
 
         except asyncio.CancelledError:
             logger.warning(f"🛑 Cognition Task Cancelled: {request_id}")
-            # Emit cancellation notice so UI doesn't hang
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                 "text": "... [Thought Interrupted]",
-                "request_id": request_id, 
+                "request_id": request_id,
                 "cancelled": True
             }, sender="cognition_agent")
-            # Also inform the execution engine that the task was cancelled
-            self.bus.emit("TASK_COMPLETED", {
-                "plan_id": payload.get("plan_id"),
-                "task_id": payload.get("task_id"),
-                "status": "cancelled",
-                "request_id": request_id
-            })
-            raise # Re-raise to ensure the task is properly cancelled
+            if payload.get("plan_id"):
+                self.bus.emit("TASK_COMPLETED", {
+                    "plan_id": payload.get("plan_id"),
+                    "task_id": payload.get("task_id"),
+                    "status": "cancelled",
+                    "request_id": request_id
+                })
+            raise
 
         except Exception as e:
+            from core.model_provider import OfflineModeError, ProviderUnavailableError
             error_msg = str(e)
-            logger.error(f"❌ Cognition Error: {error_msg}")
+            logger.error("Cognition Error: %s", type(e).__name__)
             self.bus.emit("SYSTEM_ERROR", {"source": "cognition", "message": error_msg})
-            
-            # Fallback response so user isn't stuck
+
+            if isinstance(e, OfflineModeError):
+                user_msg = "Cloud models are blocked because MAX is in local_only mode."
+            elif isinstance(e, ProviderUnavailableError):
+                user_msg = "No permitted AI model provider is currently available."
+            else:
+                user_msg = "I encountered an error generating a response. Please try again."
+
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-                "text": "My neural link is currently unstable, Sir. I apologize for the delay.",
+                "text": user_msg,
                 "request_id": request_id,
                 "error": True
             }, sender="cognition_agent")
-            
-            self.bus.emit("TASK_COMPLETED", {
-                "plan_id": payload.get("plan_id"),
-                "task_id": payload.get("task_id"),
-                "status": "failure",
-                "error": error_msg,
-                "request_id": request_id
-            })
+
+            if payload.get("plan_id"):
+                self.bus.emit("TASK_COMPLETED", {
+                    "plan_id": payload.get("plan_id"),
+                    "task_id": payload.get("task_id"),
+                    "status": "failure",
+                    "error": error_msg,
+                    "request_id": request_id
+                })
         finally:
-            # Inform Execution Engine of finality (even if failed)
-            self.bus.emit("TASK_COMPLETED", {
-                "plan_id": payload.get("plan_id"),
-                "task_id": payload.get("task_id"),
-                "request_id": request_id
-            })
-            # RULE: Always reset status to idle
             self.bus.emit("AGENT_STATUS", {"agent": "cognition", "status": "idle"})
             logger.info(f"🧠 CognitionAgent: Thinking session finalized for {request_id}")
 

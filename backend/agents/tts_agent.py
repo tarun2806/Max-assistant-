@@ -15,9 +15,17 @@ class TTSAgent:
     Tracks and stops ONLY MAX-owned speech processes (never invokes killall).
     """
 
-    def __init__(self, bus: AgentBus, terminate_timeout_s: float = 1.5):
+    def __init__(
+        self,
+        bus: AgentBus,
+        terminate_timeout_s: float = 1.5,
+        voice: str = "Samantha",
+        rate: Optional[int] = None,
+    ):
         self.bus = bus
         self.terminate_timeout_s = terminate_timeout_s
+        self.voice = voice
+        self.rate = rate
         self._lock = threading.Lock()
         self.current_process: Optional[subprocess.Popen] = None
         self.spoken_ids = deque(maxlen=20)
@@ -72,7 +80,11 @@ class TTSAgent:
 
         try:
             self.bus.emit("TTS_START", {"request_id": req_id})
-            proc = subprocess.Popen(["say", "-v", "Samantha", "--", text])
+            cmd = ["say", "-v", self.voice]
+            if self.rate is not None:
+                cmd.extend(["-r", str(int(self.rate))])
+            cmd.extend(["--", text])
+            proc = subprocess.Popen(cmd)
             with self._lock:
                 self.current_process = proc
             self.bus.executor.submit(self._wait_and_finish, proc, payload)

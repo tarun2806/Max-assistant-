@@ -1,38 +1,286 @@
-import logging
 import asyncio
-import threading
+import logging
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Ensure backend root is in path (anchored to __file__, never cwd)
 _BACKEND_PATH = os.path.dirname(os.path.abspath(__file__))
 if _BACKEND_PATH not in sys.path:
     sys.path.append(_BACKEND_PATH)
 
-from core.orchestrator import Orchestrator
-from core.config import BACKEND_DIR, load_settings
-from api.http_server import app
-from core.llm_orchestrator import LLMOrchestrator
-from core.kernel_state import kernel_state, SystemState
 import uvicorn
+from fastapi import FastAPI
+
+from api.http_server import app
+from core.config import load_settings
+from core.kernel_state import SystemState, kernel_state
+from core.llm_orchestrator import LLMOrchestrator
+from core.orchestrator import Orchestrator
 
 # Global Nervous System
 orchestrator = Orchestrator()
 
-def finalize_boot_state(failed_required, failed_optional, instances, bus, state_mgr=kernel_state):
+
+class ResourceRegistry:
+    """Tracks successfully initialized startup resources for deterministic LIFO cleanup."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: List[Tuple[str, Any, Optional[Callable[[], Any]], str]] = []
+        self._names = set()
+
+    def register(
+        self,
+        name: str,
+        instance: Any,
+        cleanup: Optional[Callable[[], Any]] = None,
+        owner: str = "kernel",
+    ) -> bool:
+        """Registers a resource once. If cleanup is omitted, detects stop/close/cleanup."""
+        if cleanup is None:
+            for method in ("stop", "close", "cleanup"):
+                fn = getattr(instance, method, None)
+                if callable(fn):
+                    cleanup = fn
+                    break
+        with self._lock:
+            if name in self._names:
+                return False
+            self._names.add(name)
+            self._entries.append((name, instance, cleanup, owner))
+        return True
+
+    def has(self, name: str) -> bool:
+        with self._lock:
+            return name in self._names
+
+    def names(self) -> List[str]:
+        with self._lock:
+            return [name for name, _, _, _ in self._entries]
+
+    def cleanup_all(self, logger: Optional[logging.Logger] = None) -> List[Tuple[str, str]]:
+        """
+        Cleans up all registered resources once in reverse registration order.
+        Each cleanup is attempted even if another raises. Returns [(name, error)].
+        """
+        log = logger or logging.getLogger("SWARM_INIT")
+        with self._lock:
+            entries = list(reversed(self._entries))
+            self._entries.clear()
+            self._names.clear()
+
+        errors: List[Tuple[str, str]] = []
+        for name, _, cleanup, owner in entries:
+            if cleanup is None:
+                continue
+            try:
+                cleanup()
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                log.error("Cleanup failure for resource '%s' (owner=%s): %s", name, owner, err_msg)
+                errors.append((name, err_msg))
+        return errors
+
+
+class LifecycleController:
+    """Owns SwarmBoot and LazyLoader threads and enforces idempotent shutdown."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.shutdown_event = threading.Event()
+        self.registry = ResourceRegistry()
+        self.boot_thread: Optional[threading.Thread] = None
+        self.lazy_thread: Optional[threading.Thread] = None
+        self._shutting_down = False
+        self._shutdown_done = False
+
+    def reset(self) -> None:
+        """Resets lifecycle state for clean restart/testing."""
+        with self._lock:
+            self.shutdown_event.clear()
+            self.registry = ResourceRegistry()
+            self.boot_thread = None
+            self.lazy_thread = None
+            self._shutting_down = False
+            self._shutdown_done = False
+
+    def is_shutting_down(self) -> bool:
+        return self.shutdown_event.is_set()
+
+    def start_boot(self, target: Callable[[], Any]) -> Optional[threading.Thread]:
+        """Starts SwarmBoot thread once; refuses if shutting down or already running."""
+        with self._lock:
+            if self.shutdown_event.is_set():
+                return None
+            if self.boot_thread is not None and self.boot_thread.is_alive():
+                return self.boot_thread
+            t = threading.Thread(target=target, name="SwarmBoot", daemon=True)
+            self.boot_thread = t
+            t.start()
+            return t
+
+    def start_lazy_loader(self, target: Callable[[], Any]) -> Optional[threading.Thread]:
+        """Starts LazyLoader thread once; refuses if shutting down or already running."""
+        with self._lock:
+            if self.shutdown_event.is_set():
+                return None
+            if self.lazy_thread is not None and self.lazy_thread.is_alive():
+                return self.lazy_thread
+            t = threading.Thread(target=target, name="LazyLoader", daemon=True)
+            self.lazy_thread = t
+            t.start()
+            return t
+
+    def wait_threads(self, timeout: float = 5.0) -> List[str]:
+        """Joins managed boot/lazy threads with bounded timeout. Returns still-alive names."""
+        with self._lock:
+            threads = [
+                (name, t)
+                for name, t in (("SwarmBoot", self.boot_thread), ("LazyLoader", self.lazy_thread))
+                if t is not None and t is not threading.current_thread()
+            ]
+        alive: List[str] = []
+        for name, t in threads:
+            t.join(timeout=timeout)
+            if t.is_alive():
+                alive.append(name)
+        return alive
+
+    def shutdown_sync(
+        self,
+        target_app: Any,
+        orch: Any,
+        state_mgr: Any = kernel_state,
+        thread_timeout: float = 5.0,
+    ) -> List[Tuple[str, str]]:
+        """
+        Ordered, idempotent shutdown:
+        1. Signal shutdown (blocks new boot/lazy work)
+        2. Set SHUTTING_DOWN state
+        3. Join SwarmBoot and LazyLoader within timeout
+        4. Clean up registered resources in reverse order
+        5. Emit STOP_VISION
+        6. Stop Orchestrator
+        7. Stop AgentBus
+        """
+        log = logging.getLogger("MAIN")
+        with self._lock:
+            if self._shutdown_done:
+                return []
+            self._shutting_down = True
+            self.shutdown_event.set()
+
+        errors: List[Tuple[str, str]] = []
+
+        try:
+            state_mgr.set_state(SystemState.SHUTTING_DOWN)
+        except Exception as exc:
+            errors.append(("kernel_state", str(exc)))
+
+        alive = self.wait_threads(timeout=thread_timeout)
+        if alive:
+            msg = f"Threads still alive after shutdown timeout: {alive}"
+            log.warning(msg)
+            errors.append(("threads", msg))
+
+        # Clean up owned resources (telemetry, skills, late-registered items)
+        errors.extend(self.registry.cleanup_all(logger=log))
+        if hasattr(target_app, "state"):
+            target_app.state.telemetry = None
+
+        try:
+            orch.bus.emit("STOP_VISION", {}, sender="kernel")
+        except Exception as exc:
+            log.error("Error emitting STOP_VISION during shutdown: %s", exc)
+            errors.append(("stop_vision", str(exc)))
+
+        try:
+            orch.stop()
+        except Exception as exc:
+            log.error("Error stopping Orchestrator during shutdown: %s", exc)
+            errors.append(("orchestrator", str(exc)))
+
+        try:
+            orch.bus.stop()
+        except Exception as exc:
+            log.error("Error stopping AgentBus during shutdown: %s", exc)
+            errors.append(("agent_bus", str(exc)))
+
+        with self._lock:
+            self._shutdown_done = True
+
+        return errors
+
+
+lifecycle = LifecycleController()
+
+
+def init_skill_bundle(
+    factories: List[Tuple[str, Callable[[], Any]]],
+    registry: Optional[ResourceRegistry] = None,
+) -> List[Tuple[str, Any]]:
+    """
+    Constructs skills sequentially; if any fails partway through, cleans up
+    previously constructed skills in reverse order before re-raising.
+    """
+    constructed: List[Tuple[str, Any]] = []
+    local_registry = ResourceRegistry()
+    try:
+        for skill_name, factory in factories:
+            instance = factory()
+            constructed.append((skill_name, instance))
+            local_registry.register(f"skill:{skill_name}", instance, owner="skills_bundle")
+            if registry is not None:
+                registry.register(f"skill:{skill_name}", instance, owner="skills_bundle")
+        return constructed
+    except Exception:
+        # Clean up already constructed skills inside this bundle
+        if registry is None:
+            local_registry.cleanup_all()
+        else:
+            # Clean up only this bundle's items that were registered
+            for skill_name, instance in reversed(constructed):
+                for method in ("stop", "close", "cleanup"):
+                    fn = getattr(instance, method, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception as exc:
+                            logging.getLogger("SWARM_INIT").error(
+                                "Bundle cleanup failed for '%s': %s", skill_name, exc
+                            )
+                        break
+        raise
+
+
+def finalize_boot_state(
+    failed_required,
+    failed_optional,
+    instances,
+    bus,
+    state_mgr=kernel_state,
+    registry: Optional[ResourceRegistry] = None,
+):
     """
     Deterministically computes and applies boot state.
-    Cleans up already-started resources (e.g. telemetry) if a required agent fails.
+    Cleans up already-started resources if a required agent fails.
     """
-    logger = logging.getLogger("SWARM_INIT")
+    log = logging.getLogger("SWARM_INIT")
     if failed_required:
-        logger.critical("Boot failed for required agents: %s", failed_required)
-        telemetry = instances.get("telemetry")
-        if telemetry is not None and hasattr(telemetry, "stop"):
-            try:
-                telemetry.stop()
-            except Exception as exc:
-                logger.warning("Cleanup error stopping telemetry after boot failure: %s", exc)
+        log.critical("Boot failed for required agents: %s", failed_required)
+        if registry is not None:
+            registry.cleanup_all(logger=log)
+        else:
+            telemetry = instances.get("telemetry")
+            if telemetry is not None and hasattr(telemetry, "stop"):
+                try:
+                    telemetry.stop()
+                except Exception as exc:
+                    log.warning("Cleanup error stopping telemetry after boot failure: %s", exc)
         state_mgr.set_state(SystemState.ERROR)
         bus.emit(
             "SYSTEM_ERROR",
@@ -42,62 +290,70 @@ def finalize_boot_state(failed_required, failed_optional, instances, bus, state_
         return SystemState.ERROR
 
     if failed_optional:
-        logger.warning("MAX OS started in DEGRADED mode; optional failures: %s", [n for n, _ in failed_optional])
+        log.warning("MAX OS started in DEGRADED mode; optional failures: %s", [n for n, _ in failed_optional])
         state_mgr.set_state(SystemState.DEGRADED)
         bus.emit("SYSTEM_BOOT", {"status": "degraded", "version": "v4.2"}, sender="kernel")
         return SystemState.DEGRADED
 
     state_mgr.set_state(SystemState.READY)
     bus.emit("SYSTEM_BOOT", {"status": "online", "version": "v4.2"}, sender="kernel")
-    logger.info("✨ MAX OS: Critical Systems Online. Neural fabric stabilized.")
+    log.info("✨ MAX OS: Critical Systems Online. Neural fabric stabilized.")
     return SystemState.READY
 
 
 def initialize_swarm():
     """
-    Asynchronous swarm initialization.
-    Runs in the background to prevent blocking the API gateway.
+    Asynchronous swarm initialization with explicit resource ownership.
+    Checks shutdown_event so late completions clean up instead of registering.
     """
-    logger = logging.getLogger("SWARM_INIT")
-    logger.info("📡 Swarm: Initiating background synchronization...")
-    
-    # BOOT PHASE 1: BOOTING - Kernel initialized, loading subsystems
+    log = logging.getLogger("SWARM_INIT")
+    log.info("📡 Swarm: Initiating background synchronization...")
+
+    if lifecycle.is_shutting_down():
+        log.info("Swarm boot skipped: shutdown already requested.")
+        return
+
     kernel_state.set_state(SystemState.BOOTING)
-    
+
     try:
-        # 0. Shared Engines
         brain = LLMOrchestrator()
         bus = orchestrator.bus
         readiness_tracker = set()
-        
-        # BOOT PHASE 2: CONNECTING - Establishing neural connections
+
         kernel_state.set_state(SystemState.CONNECTING)
-        
-        # 1. Initialize Core Infrastructure (Sequential - Critical Path)
+
         from core.intent_router import IntentRouter
         from core.planner_agent import PlannerAgent
         from core.execution_engine import ExecutionEngine
-        
+
         IntentRouter(bus)
         PlannerAgent(bus, brain)
         ExecutionEngine(bus)
-        logger.info("📡 Core Infrastructure: Online")
-        
-        # 2. Parallel Agent & Skill Initialization (Non-Blocking)
-        from concurrent.futures import ThreadPoolExecutor
-        
+        log.info("📡 Core Infrastructure: Online")
+
         def init_agent(name, factory_func):
             try:
                 instance = factory_func()
-                logger.info(f"✨ Agent Online: {name}")
+                # If shutdown began while initializing, clean up immediately
+                if lifecycle.is_shutting_down():
+                    for method in ("stop", "close", "cleanup"):
+                        fn = getattr(instance, method, None)
+                        if callable(fn):
+                            try:
+                                fn()
+                            except Exception:
+                                pass
+                            break
+                    return name, None, "cancelled_by_shutdown"
+                lifecycle.registry.register(name, instance, owner="swarm")
+                log.info("✨ Agent Online: %s", name)
                 readiness_tracker.add(name)
                 bus.emit("AGENT_READY", {"agent": name}, sender="kernel")
                 return name, instance, None
             except Exception as e:
-                logger.error(f"❌ Agent Failure [{name}]: {e}")
+                log.error("❌ Agent Failure [%s]: %s", name, e)
                 return name, None, str(e)
 
-        # Imports must remain here or be globally available
         from agents.cognition_agent import CognitionAgent
         from agents.command_agent import CommandAgent
         from agents.memory_agent import MemoryAgent
@@ -117,8 +373,8 @@ def initialize_swarm():
         from skills.code_lab_skill import CodeLabSkill
         from skills.gui_skill import GUISkill
         from skills.youtube_skill import YouTubeSkill
-        from core.workflow_engine import workflow_engine # Import global instance implementation
-        
+        from core.workflow_engine import workflow_engine
+
         critical_agents = {
             "cognition": lambda: CognitionAgent(bus, brain),
             "command": lambda: CommandAgent(bus),
@@ -131,16 +387,19 @@ def initialize_swarm():
             "presentation": lambda: PresentationGenAgent(bus, brain),
             "ml_predictor": lambda: MLPredictorAgent(bus),
             "gui_orchestrator": lambda: GUIOrchestrator(bus),
-            "skills_bundle": lambda: (
-                AppSkill(bus), 
-                FileSkill(bus), 
-                BrowserSkill(bus),
-                ScraperSkill(bus),
-                OCRSkill(bus),
-                CodeLabSkill(bus),
-                GUISkill(bus),
-                YouTubeSkill(bus)
-            )
+            "skills_bundle": lambda: init_skill_bundle(
+                [
+                    ("app_skill", lambda: AppSkill(bus)),
+                    ("file_skill", lambda: FileSkill(bus)),
+                    ("browser_skill", lambda: BrowserSkill(bus)),
+                    ("scraper_skill", lambda: ScraperSkill(bus)),
+                    ("ocr_skill", lambda: OCRSkill(bus)),
+                    ("code_lab_skill", lambda: CodeLabSkill(bus)),
+                    ("gui_skill", lambda: GUISkill(bus)),
+                    ("youtube_skill", lambda: YouTubeSkill(bus)),
+                ],
+                registry=lifecycle.registry,
+            ),
         }
 
         required_agents = {"cognition", "command", "memory", "tts"}
@@ -148,7 +407,6 @@ def initialize_swarm():
         failed_optional = []
         instances = {}
 
-        # Initialize critical swarm in parallel
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = [executor.submit(init_agent, name, func) for name, func in critical_agents.items()]
             for future in futures:
@@ -161,112 +419,110 @@ def initialize_swarm():
                 else:
                     instances[name] = instance
 
-        # 3. Initialize Workflow Engine
+        if lifecycle.is_shutting_down():
+            lifecycle.registry.cleanup_all(logger=log)
+            app.state.telemetry = None
+            return
+
         workflow_engine.load_workflows()
         bus.emit("WORKFLOW_ENGINE_READY", {"count": len(workflow_engine.workflows)})
 
-        # Store actual TelemetryAgent instance (never a lambda)
-        app.state.telemetry = instances.get("telemetry")
-
         # 4. Boot Orchestrator
+        app.state.telemetry = instances.get("telemetry")
+        from core.voice.session import VoiceSessionController
+        voice_session = VoiceSessionController(bus)
+        app.state.voice_session = voice_session
+        lifecycle.registry.register("voice_session", voice_session, owner="swarm")
         orchestrator.start()
 
-        # BOOT PHASE 3: Report accurate state (never READY if required agent failed)
-        final_state = finalize_boot_state(failed_required, failed_optional, instances, bus, kernel_state)
+        final_state = finalize_boot_state(
+            failed_required,
+            failed_optional,
+            instances,
+            bus,
+            kernel_state,
+            registry=lifecycle.registry,
+        )
         if final_state == SystemState.ERROR:
             app.state.telemetry = None
             return
 
-        # 5. Lazy Load Heavy Modules (ListenerAgent / Whisper)
         def lazy_load_listener():
+            if lifecycle.is_shutting_down():
+                return
             try:
                 from agents.listener_agent import ListenerAgent
-                app.state.listener = ListenerAgent(bus)
-                logger.info("🎙️ ListenerAgent (Whisper) Online (Lazy Loaded)")
+                listener = ListenerAgent(bus)
+                if lifecycle.is_shutting_down():
+                    for method in ("stop", "close", "cleanup"):
+                        fn = getattr(listener, method, None)
+                        if callable(fn):
+                            fn()
+                            break
+                    return
+                app.state.listener = listener
+                lifecycle.registry.register("listener", listener, owner="lazy_loader")
+                log.info("🎙️ ListenerAgent (Whisper) Online (Lazy Loaded)")
             except Exception as e:
-                logger.error(f"❌ ListenerAgent Lazy Load Failed: {e}")
+                log.error("❌ ListenerAgent Lazy Load Failed: %s", e)
 
-        threading.Thread(target=lazy_load_listener, name="LazyLoader", daemon=True).start()
-        
+        lifecycle.start_lazy_loader(lazy_load_listener)
+
     except Exception as e:
-        logger.critical(f"🛑 BOOT CRITICAL FAILURE: {e}")
+        log.critical("🛑 BOOT CRITICAL FAILURE: %s", e)
+        lifecycle.registry.cleanup_all(logger=log)
+        app.state.telemetry = None
         kernel_state.set_state(SystemState.ERROR)
         try:
-            bus.emit("SYSTEM_ERROR", {"message": f"Boot failure: {str(e)}", "fatal": True}, sender="kernel")
-        except: pass
-        # In a production environment, we might sys.exit(1) here if it's truly unrecoverable
-        # For now, we allow the API to stay up for diagnostics
+            orchestrator.bus.emit(
+                "SYSTEM_ERROR",
+                {"message": f"Boot failure: {str(e)}", "fatal": True},
+                sender="kernel",
+            )
+        except Exception:
+            pass
 
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Global system lifecycle manager.
-    Ensures background threads and neural loops shut down before Python exit.
-    """
-    # --- STARTUP ---
+    """Global system lifecycle manager with non-blocking ordered shutdown."""
     import api.http_server
+
     try:
         api.http_server.server_loop = asyncio.get_running_loop()
     except RuntimeError:
         api.http_server.server_loop = asyncio.get_event_loop()
-    
-    # Launch swarm in background
-    boot_thread = threading.Thread(target=initialize_swarm, name="SwarmBoot", daemon=True)
-    boot_thread.start()
-    
-    yield
-    
-    # --- SHUTDOWN ---
-    logger.warning("🛑 MAX OS: Shutdown sequence initiated...")
-    
-    # 1. Authoritative State Update
-    try:
-        kernel_state.set_state(SystemState.SHUTTING_DOWN)
-    except: pass
-    
-    # 2. Stop Telemetry & Vision (Camera release etc)
-    try:
-        if getattr(app.state, "telemetry", None) and hasattr(app.state.telemetry, "stop"):
-            app.state.telemetry.stop()
-    except Exception:
-        pass
-    try:
-        orchestrator.bus.emit("STOP_VISION", {}, sender="kernel")
-    except: pass
 
-    # 3. Stop Orchestrator & Bus (Critical)
-    try:
-        orchestrator.stop() # Signals bus to stop
-        # Wait slightly for events to flush
-        await asyncio.sleep(0.5)
-        orchestrator.bus.stop()
-    except Exception as e:
-        logger.error(f"Error during bus shutdown: {e}")
-    
-    # 4. Final log flush
+    lifecycle.reset()
+    lifecycle.start_boot(initialize_swarm)
+
+    yield
+
+    logger.warning("🛑 MAX OS: Shutdown sequence initiated...")
+    await asyncio.to_thread(lifecycle.shutdown_sync, app, orchestrator, kernel_state, 5.0)
     logging.shutdown()
     print("👋 MAX OS: Kernel offline.")
+
 
 app.router.lifespan_context = lifespan
 
 if __name__ == "__main__":
-    # Setup Logging
     logging.basicConfig(
         level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
-    
-    # Validate mandatory configuration before binding
+
     settings = load_settings()
     settings.validate(require_auth=True)
 
     logger = logging.getLogger("MAIN")
-    logger.info("MAX OS API Gateway launching on %s:%s (%s)", settings.host, settings.port, settings.environment.value)
+    logger.info(
+        "MAX OS API Gateway launching on %s:%s (%s)",
+        settings.host,
+        settings.port,
+        settings.environment.value,
+    )
 
-    # Start the bus basic loop before uvicorn (minimal block)
     orchestrator.bus.start()
     if not orchestrator.bus.wait_for_loop():
         logger.error("❌ Neural Loop failed to stabilize. System may be unresponsive.")

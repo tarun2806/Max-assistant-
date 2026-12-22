@@ -10,6 +10,7 @@ import {
 import AssistantOrb from '../components/AssistantOrb';
 import { useAssistantState } from '../hooks/useAssistantState';
 import useWebSocket from '../hooks/useWebSocket';
+import useVoiceStatus from '../hooks/useVoiceStatus';
 import { PerformanceContext } from '../state/PerformanceContext';
 import MaxMainLayout from '../layouts/MaxMainLayout';
 
@@ -251,6 +252,7 @@ const CenterControls = memo(({ onStart, onMicToggle, onCamToggle, isMicActive, i
 
 const Home = () => {
     const { state, updateKernelState } = useAssistantState();
+    const { voiceState, applyWsVoiceState, toggleMute, stopVoice, interruptVoice } = useVoiceStatus(API_BASE_URL);
     const { updateTelemetry, updateAudioLevel, audioLevel } = useContext(PerformanceContext);
     const [messages, setMessages] = useState([]);
     const [inputText, setInputText] = useState("");
@@ -329,6 +331,7 @@ const Home = () => {
         
         switch (type) {
             case 'SYSTEM_STATE': updateKernelState(payload.status); break;
+            case 'VOICE_STATE': applyWsVoiceState(payload); break;
             case 'TELEMETRY_UPDATE': updateTelemetry({ cpu: Math.round(payload.cpu_percent || 0), ram: Math.round(payload.ram_percent || 45), battery: payload.battery }); break;
             case 'RESPONSE_STREAM': bufferStreamChunk(resId, payload.chunk); break;
             case 'AUDIO_LEVEL': updateAudioLevel(payload.level || 0); break;
@@ -348,7 +351,7 @@ const Home = () => {
                 else if (payload.action === 'off' && isCameraActive) { if (cameraStream) cameraStream.getTracks().forEach(t => t.stop()); setCameraStream(null); setIsCameraActive(false); }
                 break;
         }
-    }, [updateKernelState, updateTelemetry, updateAudioLevel, bufferStreamChunk, isCameraActive, cameraStream]);
+    }, [updateKernelState, updateTelemetry, updateAudioLevel, bufferStreamChunk, applyWsVoiceState, isCameraActive, cameraStream]);
 
     const toggleCamera = useCallback(async () => {
         if (isCameraActive) {
@@ -400,7 +403,37 @@ const Home = () => {
                         <span className="text-[10px] font-black tracking-[0.4em] text-[#d4af37] uppercase">CORE SYSTEM</span>
                     </div>
                     <AssistantOrb state={getOrbState()} audioLevel={audioLevel} size={400} />
-                    <div className="center-controls">
+                    <div className="center-controls flex flex-col items-center gap-3">
+                        <div className="flex items-center gap-3 text-[10px] tracking-widest uppercase">
+                            <span className="text-white/60">
+                                VOICE: {voiceState.available ? voiceState.state : 'UNAVAILABLE'}
+                                {voiceState.muted ? ' (MUTED)' : ''}
+                            </span>
+                            <button
+                                onClick={toggleMute}
+                                aria-label="Toggle voice mute"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                {voiceState.muted ? 'UNMUTE' : 'MUTE'}
+                            </button>
+                            <button
+                                onClick={interruptVoice}
+                                aria-label="Interrupt speech"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                INTERRUPT
+                            </button>
+                            <button
+                                onClick={stopVoice}
+                                aria-label="Stop voice session"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                STOP
+                            </button>
+                        </div>
+                        {voiceState.last_error && (
+                            <div className="text-[10px] text-amber-400/90">{voiceState.last_error}</div>
+                        )}
                         <CenterControls 
                             onStart={() => window.location.reload()} 
                             onMicToggle={toggleVoice}

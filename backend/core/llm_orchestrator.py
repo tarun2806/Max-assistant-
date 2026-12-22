@@ -1,57 +1,170 @@
-import os
 import logging
-from typing import List, Dict, Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+from core.config import LLMMode, load_settings
 from core.llm_engine.groq_client import GroqClient
+from core.llm_engine.groq_provider import GroqProvider
 from core.llm_engine.local_brain import MaxBrain
+from core.llm_engine.ollama_provider import OllamaProvider
+from core.model_provider import (
+    ModelCapability,
+    ModelRequest,
+    ModelRouter,
+    OfflineModeError,
+    ProviderError,
+    ProviderUnavailableError,
+)
 
 logger = logging.getLogger("LLM_ORCHESTRATOR")
 
+
 class LLMOrchestrator:
     """
-    MAX OS v5.0 Neural Orchestrator
-    Responsibility: Dual-Brain Architecture.
-    - Groq: High-level reasoning and complex generation.
-    - MaxBrain: Instant OS command execution (MAX_BRAIN_V1).
-    """
-    def __init__(self):
-        self.groq = GroqClient()
-        self.local_brain = MaxBrain()
-        logger.info("🧠 LLM Orchestrator: Dual-Brain System Online.")
+    Authoritative model routing orchestrator backed by ModelRouter.
 
-    async def generate_stream(self, prompt: str, context: Any = None, use_reasoning: bool = False, extra_context: str = "") -> AsyncGenerator[str, None]:
-        """Streams from Groq (Reasoning Brain)."""
-        logger.debug("🧠 Using Cloud Brain (Groq)")
-        async for chunk in self.groq.generate_stream(prompt, context, use_reasoning, extra_context):
+    Policies (from Settings.llm_mode):
+    - local_only: only local providers (e.g. Ollama); never falls back to cloud.
+    - hybrid: prefers configured default provider; explicit policy-checked fallback.
+    - cloud_only: only cloud providers (e.g. Groq).
+    """
+
+    def __init__(
+        self,
+        llm_mode: Optional[LLMMode] = None,
+        default_provider: Optional[str] = None,
+        fallback_provider: Optional[str] = None,
+        router: Optional[ModelRouter] = None,
+        groq_client: Optional[GroqClient] = None,
+        ollama_provider: Optional[OllamaProvider] = None,
+    ):
+        settings = load_settings(load_dotenv_file=True)
+        self.llm_mode = llm_mode if llm_mode is not None else settings.llm_mode
+        self.local_brain = MaxBrain()
+
+        if router is not None:
+            self.router = router
+            self.groq = groq_client if groq_client is not None else GroqClient()
+        else:
+            default_name = default_provider or settings.default_provider
+            fallback_name = fallback_provider if fallback_provider is not None else settings.fallback_provider
+            self.router = ModelRouter(
+                llm_mode=self.llm_mode,
+                default_provider=default_name,
+                fallback_provider=fallback_name,
+            )
+            self.ollama = ollama_provider if ollama_provider is not None else OllamaProvider()
+            self.groq = groq_client if groq_client is not None else GroqClient(api_key=settings.groq_api_key)
+            self.router.register(self.ollama)
+            self.router.register(GroqProvider(client=self.groq))
+
+        logger.info("LLMOrchestrator online (mode=%s).", self.llm_mode.value)
+
+    def list_providers(self) -> List[Dict[str, Any]]:
+        return self.router.list_providers()
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        context: Any = None,
+        use_reasoning: bool = False,
+        extra_context: str = "",
+        preferred_provider: Optional[str] = None,
+        timeout_s: float = 30.0,
+    ) -> AsyncGenerator[str, None]:
+        """Streams from the policy-selected provider. Raises ProviderError on failure."""
+        capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
+        provider = self.router.select(
+            capability=capability,
+            preferred=preferred_provider,
+            allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
+        )
+        req = ModelRequest(
+            prompt=prompt,
+            context=context if isinstance(context, list) else [],
+            system_context=extra_context,
+            capability=capability,
+            timeout_s=timeout_s,
+        )
+        logger.debug("Streaming via provider '%s' (mode=%s).", provider.info().name, self.llm_mode.value)
+        async for chunk in provider.generate_stream(req):
             yield chunk
 
-    async def generate(self, prompt: str, context: List[Dict[str, str]] = None, use_reasoning: bool = False, extra_context: str = "") -> str:
-        """Non-streaming generation via Groq."""
-        return await self.groq.generate(prompt, context, use_reasoning, extra_context)
+    async def generate(
+        self,
+        prompt: str,
+        context: Optional[List[Dict[str, str]]] = None,
+        use_reasoning: bool = False,
+        extra_context: str = "",
+        preferred_provider: Optional[str] = None,
+        timeout_s: float = 15.0,
+    ) -> str:
+        """Non-streaming generation through the policy-selected provider."""
+        capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
+        provider = self.router.select(
+            capability=capability,
+            preferred=preferred_provider,
+            allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
+        )
+        req = ModelRequest(
+            prompt=prompt,
+            context=context if isinstance(context, list) else [],
+            system_context=extra_context,
+            capability=capability,
+            timeout_s=timeout_s,
+        )
+        response = await provider.generate(req)
+        return response.text
 
-    async def analyze_image(self, base64_image: str, prompt: str = "What do you see?", extra_context: str = "") -> str:
-        """Vision analysis (Groq)."""
-        return await self.groq.analyze_image(base64_image, prompt, extra_context)
+    async def analyze_image(
+        self,
+        base64_image: str,
+        prompt: str = "What do you see?",
+        extra_context: str = "",
+        preferred_provider: Optional[str] = None,
+        timeout_s: float = 45.0,
+    ) -> str:
+        """Vision analysis routed strictly through ModelRouter policy."""
+        provider = self.router.select(
+            capability=ModelCapability.VISION,
+            preferred=preferred_provider,
+            allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
+        )
+        req = ModelRequest(
+            prompt=prompt,
+            system_context=extra_context,
+            capability=ModelCapability.VISION,
+            image_base64=base64_image,
+            timeout_s=timeout_s,
+        )
+        response = await provider.analyze_image(req)
+        return response.text
 
     async def classify(self, text: str, skills_info: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
-        HYBRID CLASSIFICATION:
-        1. Try Local Brain first (Instant, 0ms latency)
-        2. Fallback to Groq for complex understanding
+        Hybrid classification with normalized output schema:
+        1. Local deterministic MaxBrain first (zero network latency).
+        2. Optional cloud classification only when permitted by LLMMode.
         """
-        # 1. Ask Local Brain
         intent = await self.local_brain.classify_intent(text)
-        
         if intent != "GENERAL_REASONING":
-            logger.info(f"⚡ Local Brain interrupted: Detected OS Command [{intent}]")
-            # Extract basic params instantly
             params = await self.local_brain.execute_command(intent, text)
             return {
-                "skill": intent,
-                "confidence": 1.0,
+                "skill_name": intent,
+                "intent": intent,
+                "entities": params,
                 "parameters": params,
-                "engine": "MAX_CORE_V4 (Local)"
+                "confidence": 1.0,
+                "engine": "MAX_CORE_LOCAL",
             }
-            
-        # 2. Ask Groq (Complex Reasoning)
-        logger.debug("🤔 Local Brain unsure, routing to Groq...")
-        return await self.groq.classify(text, skills_info)
+
+        if self.llm_mode == LLMMode.LOCAL_ONLY:
+            raise OfflineModeError("Cloud intent classification blocked in local_only mode.")
+
+        provider = self.router.select(
+            capability=ModelCapability.CLASSIFICATION,
+            allow_fallback=True,
+        )
+        if provider.info().name == "groq" and self.groq.is_configured():
+            return await self.groq.classify(text, skills_info)
+
+        return {"skill_name": "none", "intent": "none", "entities": {}, "parameters": {}, "confidence": 0.0}
