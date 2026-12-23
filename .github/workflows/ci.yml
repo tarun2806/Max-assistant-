@@ -42,7 +42,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 -m pip install -r backend/requirements.lock.txt pytest pytest-asyncio
+      - name: Install PortAudio for PyAudio build
+        run: brew install portaudio
+      - name: Install backend dependencies
+        run: |
+          PA_PREFIX="$(brew --prefix portaudio)"
+          CFLAGS="-I${PA_PREFIX}/include" LDFLAGS="-L${PA_PREFIX}/lib" \
+            python3 -m pip install -r backend/requirements.lock.txt pytest pytest-asyncio
       - run: bash -n scripts/build_macos_app.sh && bash -n scripts/sign_and_notarize.sh
       - name: Python AST validation
         run: |
