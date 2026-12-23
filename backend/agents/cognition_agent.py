@@ -338,13 +338,26 @@ class CognitionAgent:
             
             full_response = ""
             
-            # Stream the response with extra semantic context
+            # Stream the response with extra semantic context & bounded read-only personal memory
             from core.conversation_context import conversation_context
             session_id = payload.get("session_id") or (payload.get("context") or {}).get("session_id")
             session_history = conversation_context.get_context(session_id)
             effective_context = session_history if session_history else context
 
-            async for chunk in self.llm.generate_stream(prompt, effective_context, extra_context=full_context_str):
+            personal_mem_store = None
+            try:
+                from core.memory import get_personal_memory_store
+                personal_mem_store = get_personal_memory_store()
+            except Exception as mem_exc:
+                logger.warning("PersonalMemoryStore unavailable during reasoning: %s", type(mem_exc).__name__)
+
+            async for chunk in self.llm.generate_stream(
+                prompt,
+                effective_context,
+                extra_context=full_context_str,
+                memory_store=personal_mem_store,
+                session_id=session_id,
+            ):
                 full_response += chunk
                 self.bus.emit("RESPONSE_STREAM", {"chunk": chunk, "request_id": request_id}, sender="cognition_agent")
 

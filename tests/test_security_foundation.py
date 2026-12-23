@@ -516,26 +516,33 @@ def test_scraper_ssrf_blocks_dns_to_private_and_disables_outbound_fetch(monkeypa
     with pytest.raises(UnsafeURLError):
         validate_public_url("https://rebind.example.com")
 
-    # Even with public DNS, outbound fetch is disabled pending DNS-rebinding protection
+    # Public URLs go strictly through pinned_http_get, never unpinned requests.get
     monkeypatch.setattr(
         socket,
         "getaddrinfo",
         lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
     )
     called = []
+    pinned_calls = []
     monkeypatch.setattr(requests, "get", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(
+        "skills.scraper_skill.pinned_http_get",
+        lambda url, **kw: (pinned_calls.append(url) or (url, b"<html><body>Pinned OK</body></html>")),
+    )
 
-    with pytest.raises(UnsafeURLError, match="disabled"):
-        fetch_public_url("https://example.com/page", headers={})
+    final_url, html = fetch_public_url("https://example.com/page", headers={})
+    assert final_url == "https://example.com/page"
+    assert "Pinned OK" in html
     assert called == []
+    assert pinned_calls == ["https://example.com/page"]
 
-    # ScraperSkill event path cannot bypass fetch restriction either
+    # ScraperSkill event path also uses pinned_http_get exclusively
     mock_bus = MagicMock()
     skill = ScraperSkill(mock_bus)
     skill.handle_scrape({"url": "https://example.com/page", "request_id": "s1"})
     assert called == []
     _, payload = mock_bus.emit.call_args[0]
-    assert payload.get("error") == "ssrf_blocked"
+    assert "Pinned OK" in payload.get("text", "")
 
 
 def test_tts_agent_stops_only_owned_process_without_killall(monkeypatch):

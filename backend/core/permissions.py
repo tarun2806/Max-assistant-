@@ -33,6 +33,7 @@ class PermissionAction:
     risk_level: RiskLevel
     target: str = ""
     actor: str = "system"
+    session_id: str = ""
     requires_confirmation: bool = False
     is_arbitrary_shell: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -63,7 +64,7 @@ class PermissionManager:
     def __init__(self, confirmation_ttl_s: float = DEFAULT_CONFIRMATION_TTL_S):
         self.confirmation_ttl_s = confirmation_ttl_s
         self._lock = threading.Lock()
-        self._pending_confirmations: Dict[str, tuple[str, str, str, float]] = {}
+        self._pending_confirmations: Dict[str, tuple[str, str, str, str, float]] = {}
 
     def check(
         self,
@@ -99,8 +100,9 @@ class PermissionManager:
             or action.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
         )
         if needs_confirm:
-            if confirmation_token and self._consume_confirmation(
-                confirmation_token, action.tool_id, action.action, action.target
+            # Never allow an LLM actor to self-approve with a confirmation token
+            if confirmation_token and action.actor != "llm" and self._consume_confirmation(
+                confirmation_token, action.tool_id, action.action, action.target, action.session_id
             ):
                 return self._record(
                     audit_id,
@@ -109,7 +111,7 @@ class PermissionManager:
                     "Approved with valid user confirmation token.",
                 )
 
-            token = self._issue_confirmation(action.tool_id, action.action, action.target)
+            token = self._issue_confirmation(action.tool_id, action.action, action.target, action.session_id)
             return self._record(
                 audit_id,
                 action,
@@ -125,15 +127,15 @@ class PermissionManager:
             "Allowed by permission policy.",
         )
 
-    def _issue_confirmation(self, tool_id: str, action: str, target: str) -> str:
+    def _issue_confirmation(self, tool_id: str, action: str, target: str, session_id: str = "") -> str:
         token = secrets.token_urlsafe(16)
         expires_at = time.time() + self.confirmation_ttl_s
         with self._lock:
             self._purge_expired_locked()
-            self._pending_confirmations[token] = (tool_id, action, target, expires_at)
+            self._pending_confirmations[token] = (tool_id, action, target, session_id or "", expires_at)
         return token
 
-    def _consume_confirmation(self, token: str, tool_id: str, action: str, target: str) -> bool:
+    def _consume_confirmation(self, token: str, tool_id: str, action: str, target: str, session_id: str = "") -> bool:
         with self._lock:
             self._purge_expired_locked()
             matched_key = None
@@ -143,7 +145,7 @@ class PermissionManager:
                     break
             if matched_key is None:
                 return False
-            expected_tool, expected_action, expected_target, expires_at = self._pending_confirmations[matched_key]
+            expected_tool, expected_action, expected_target, expected_session, expires_at = self._pending_confirmations[matched_key]
             if time.time() > expires_at:
                 self._pending_confirmations.pop(matched_key, None)
                 return False
@@ -151,14 +153,43 @@ class PermissionManager:
                 expected_tool != tool_id
                 or expected_action != action
                 or expected_target != target
+                or expected_session != (session_id or "")
             ):
                 return False
             self._pending_confirmations.pop(matched_key, None)
             return True
 
+    def revoke_confirmation(self, token: str) -> bool:
+        """Explicitly cancels/revokes a pending confirmation token so it can never be used."""
+        if not token:
+            return False
+        with self._lock:
+            self._purge_expired_locked()
+            for candidate in list(self._pending_confirmations.keys()):
+                if hmac.compare_digest(candidate, token):
+                    self._pending_confirmations.pop(candidate, None)
+                    return True
+        return False
+
+    def list_pending(self, session_id: Optional[str] = None) -> list[Dict[str, Any]]:
+        """Returns non-secret metadata for pending confirmation requests."""
+        now = time.time()
+        with self._lock:
+            self._purge_expired_locked()
+            return [
+                {
+                    "tool_id": tool_id,
+                    "action": action,
+                    "target": target,
+                    "expires_in_s": max(0.0, round(exp - now, 2)),
+                }
+                for (tool_id, action, target, sid, exp) in self._pending_confirmations.values()
+                if session_id is None or sid == session_id
+            ]
+
     def _purge_expired_locked(self) -> None:
         now = time.time()
-        expired = [t for t, (_, _, _, exp) in self._pending_confirmations.items() if now > exp]
+        expired = [t for t, (_, _, _, _, exp) in self._pending_confirmations.items() if now > exp]
         for token in expired:
             self._pending_confirmations.pop(token, None)
 

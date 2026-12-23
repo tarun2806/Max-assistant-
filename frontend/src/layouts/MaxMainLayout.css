@@ -55,10 +55,8 @@
 
 /* Center controls */
 .center-controls {
-  position: absolute;
-  bottom: 24px;
-  left: 50%;
-  transform: translateX(-50%);
   display: flex;
+  align-items: center;
+  justify-content: center;
   gap: 16px;
 }

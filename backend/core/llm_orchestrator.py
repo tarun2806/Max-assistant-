@@ -70,18 +70,24 @@ class LLMOrchestrator:
         extra_context: str = "",
         preferred_provider: Optional[str] = None,
         timeout_s: float = 30.0,
+        memory_store: Any = None,
+        session_id: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """Streams from the policy-selected provider. Raises ProviderError on failure."""
+        from core.memory.store import format_memory_context
+
         capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
         provider = self.router.select(
             capability=capability,
             preferred=preferred_provider,
             allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
         )
+        mem_ctx = format_memory_context(prompt, memory_store=memory_store, session_id=session_id)
+        combined_context = "\n\n".join(p for p in (extra_context, mem_ctx) if p)
         req = ModelRequest(
             prompt=prompt,
             context=context if isinstance(context, list) else [],
-            system_context=extra_context,
+            system_context=combined_context,
             capability=capability,
             timeout_s=timeout_s,
         )
@@ -97,18 +103,24 @@ class LLMOrchestrator:
         extra_context: str = "",
         preferred_provider: Optional[str] = None,
         timeout_s: float = 15.0,
+        memory_store: Any = None,
+        session_id: Optional[str] = None,
     ) -> str:
         """Non-streaming generation through the policy-selected provider."""
+        from core.memory.store import format_memory_context
+
         capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
         provider = self.router.select(
             capability=capability,
             preferred=preferred_provider,
             allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
         )
+        mem_ctx = format_memory_context(prompt, memory_store=memory_store, session_id=session_id)
+        combined_context = "\n\n".join(p for p in (extra_context, mem_ctx) if p)
         req = ModelRequest(
             prompt=prompt,
             context=context if isinstance(context, list) else [],
-            system_context=extra_context,
+            system_context=combined_context,
             capability=capability,
             timeout_s=timeout_s,
         )

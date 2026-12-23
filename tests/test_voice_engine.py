@@ -379,3 +379,106 @@ def test_voice_control_endpoints_mute_interrupt_stop(monkeypatch):
     assert stp.status_code == 200 and stp.json()["state"] == "IDLE"
 
 
+def test_voice_start_endpoint_auth_idempotency_mute_unavailable_and_restart(monkeypatch):
+    """MOCKED audio worker tests for explicit POST /voice/start activation lifecycle."""
+    from fastapi.testclient import TestClient
+    import api.http_server as http_server
+    import core.voice.wake_word as ww_mod
+    import core.voice.pipeline as pl_mod
+
+    token = "voice_start_test_token"
+    monkeypatch.setenv("MAX_ACCESS_TOKEN", token)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_bus = MagicMock()
+    ctrl = VoiceSessionController(mock_bus, session_id="start_sess")
+    http_server.app.state.voice_session = ctrl
+    http_server.app.state.audio_pipeline = None
+
+    client = TestClient(http_server.app)
+
+    # 1. Unauthenticated rejected
+    assert client.post("/voice/start").status_code in (401, 403)
+
+    # 2. Muted blocks start honestly
+    ctrl.set_muted(True)
+    res_muted = client.post("/voice/start", headers=headers)
+    assert res_muted.status_code == 200
+    assert res_muted.json()["status"] == "muted"
+    assert res_muted.json()["started"] is False
+    ctrl.set_muted(False)
+
+    # 3. Unavailable wake-word engine returns honest 503
+    class UnavailableWake:
+        def __init__(self, phrase="hey max"):
+            pass
+
+        def status(self):
+            return ww_mod.WakeWordStatus("mock", "hey max", False, "model missing")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ww_mod, "VoskWakeWordEngine", UnavailableWake)
+    res_unavail = client.post("/voice/start", headers=headers)
+    assert res_unavail.status_code == 503
+
+    # 4. Successful start -> idempotent repeated start -> stop -> clean restart
+    created = []
+
+    class FakeWake:
+        def __init__(self, phrase="hey max"):
+            pass
+
+        def status(self):
+            return ww_mod.WakeWordStatus("mock_vosk", "hey max", True, "ready")
+
+        def close(self):
+            pass
+
+    class FakePipeline:
+        def __init__(self, controller, wake_engine, stt_engine):
+            self.controller = controller
+            self.wake_engine = wake_engine
+            self.running = False
+            self.last_error = None
+            created.append(self)
+
+        def start(self):
+            self.running = True
+            return True
+
+        def stop(self):
+            self.running = False
+            return True
+
+        def is_running(self):
+            return self.running
+
+    monkeypatch.setattr(ww_mod, "VoskWakeWordEngine", FakeWake)
+    monkeypatch.setattr(pl_mod, "AudioPipelineWorker", FakePipeline)
+
+    r1 = client.post("/voice/start", headers=headers)
+    assert r1.status_code == 200 and r1.json()["status"] == "started"
+    assert len(created) == 1
+
+    # Duplicate start does NOT create another worker
+    r2 = client.post("/voice/start", headers=headers)
+    assert r2.status_code == 200 and r2.json()["status"] == "already_running"
+    assert len(created) == 1
+
+    # Stop while active clears worker; stop while idle is safe
+    assert client.post("/voice/stop", headers=headers).status_code == 200
+    assert created[0].running is False
+    assert client.post("/voice/stop", headers=headers).status_code == 200
+
+    # Restart after stop creates a fresh worker cleanly
+    r3 = client.post("/voice/start", headers=headers)
+    assert r3.status_code == 200 and r3.json()["status"] == "started"
+    assert len(created) == 2
+
+    # Final cleanup
+    client.post("/voice/stop", headers=headers)
+
+
+

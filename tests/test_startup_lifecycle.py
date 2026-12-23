@@ -274,7 +274,6 @@ def test_h_full_shutdown_order_error_isolation_and_idempotency():
 # --- Scraper SSRF regression spy verification ---
 
 @pytest.mark.parametrize("url", [
-    "https://example.com",
     "http://127.0.0.1:8000/health",
     "http://localhost:8000/status",
     "http://169.254.169.254/latest/meta-data/",
@@ -284,7 +283,7 @@ def test_h_full_shutdown_order_error_isolation_and_idempotency():
 def test_scraper_all_entry_points_never_invoke_network(url, monkeypatch):
     import socket
 
-    # Pretend DNS is public so even public URLs prove outbound fetch is blocked
+    # Even if DNS were tricked, forbidden literals/hostnames are blocked before any network call
     monkeypatch.setattr(
         socket,
         "getaddrinfo",

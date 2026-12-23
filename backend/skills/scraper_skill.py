@@ -2,7 +2,7 @@ import ipaddress
 import logging
 import socket
 import urllib.parse
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import requests
 from bs4 import BeautifulSoup
@@ -91,15 +91,175 @@ def validate_public_url(url: str) -> str:
     return url.strip()
 
 
+def validate_redirect_chain(initial_url: str, redirect_urls: list[str] | None = None) -> str:
+    """
+    Validates an initial URL and every redirect hop against SSRF policy.
+    Raises UnsafeURLError if any hop violates scheme, hostname, DNS, or public-IP rules.
+    """
+    hops = [initial_url] + list(redirect_urls or [])
+    if len(hops) - 1 > MAX_REDIRECTS:
+        raise UnsafeURLError(f"Too many redirects (max {MAX_REDIRECTS}).")
+    last_safe = ""
+    for hop in hops:
+        last_safe = validate_public_url(hop)
+    return last_safe
+
+
+def resolve_and_pin_public_ip(url: str) -> tuple[str, str, int, str]:
+    """
+    Validates URL scheme/hostname/DNS and returns (normalized_url, pinned_ip, port, hostname).
+    Raises UnsafeURLError if hostname resolves to any non-public IPv4/IPv6 (including
+    IPv4-mapped IPv6, loopback, private, link-local, multicast, reserved, unspecified).
+    """
+    if not url or not isinstance(url, str):
+        raise UnsafeURLError("URL must be a non-empty string.")
+
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        raise UnsafeURLError(f"Unsupported URL scheme '{parsed.scheme}'. Only http and https are allowed.")
+    if not parsed.hostname:
+        raise UnsafeURLError("URL is missing a valid hostname.")
+
+    hostname = parsed.hostname.strip().lower().rstrip(".")
+    if hostname in FORBIDDEN_HOSTNAMES or hostname.endswith(".localhost"):
+        raise UnsafeURLError(f"Hostname '{hostname}' is forbidden by SSRF policy.")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    # Reject literal non-public IPs directly before DNS lookup
+    try:
+        ipaddress.ip_address(hostname)
+        if not _is_public_ip(hostname):
+            raise UnsafeURLError(f"IP address '{hostname}' is not publicly routable.")
+        return url.strip(), hostname, port, hostname
+    except ValueError as exc:
+        if isinstance(exc, UnsafeURLError):
+            raise
+
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise UnsafeURLError(f"DNS resolution failed for '{hostname}': {exc}") from exc
+
+    if not infos:
+        raise UnsafeURLError(f"No DNS records found for '{hostname}'.")
+
+    pinned_ip = None
+    for _, _, _, _, sockaddr in infos:
+        resolved_ip = sockaddr[0]
+        if not _is_public_ip(resolved_ip):
+            raise UnsafeURLError(
+                f"Hostname '{hostname}' resolved to forbidden non-public address."
+            )
+        if pinned_ip is None:
+            pinned_ip = resolved_ip
+
+    return url.strip(), pinned_ip, port, hostname  # type: ignore[return-value]
+
+
+def pinned_http_get(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 10.0,
+    max_redirects: int = MAX_REDIRECTS,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+) -> tuple[str, bytes]:
+    """
+    Connection-time IP-pinned HTTP/HTTPS GET client.
+    Connects directly to the validated pinned IP (preventing TOCTOU DNS rebinding),
+    preserves TLS SNI and full certificate/hostname verification for HTTPS, disables
+    automatic redirects, and re-validates + re-pins every redirect hop independently.
+    """
+    import http.client
+    import ssl
+
+    current_url = url
+    req_headers = dict(headers or {})
+
+    for _ in range(max_redirects + 1):
+        safe_url, pinned_ip, port, hostname = resolve_and_pin_public_ip(current_url)
+        parsed = urllib.parse.urlparse(safe_url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        req_headers["Host"] = hostname if port in (80, 443) else f"{hostname}:{port}"
+        sock = None
+        conn = None
+        try:
+            sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+            if parsed.scheme == "https":
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = True
+                ctx.verify_mode = ssl.CERT_REQUIRED
+                tls_sock = ctx.wrap_socket(sock, server_hostname=hostname)
+                conn = http.client.HTTPSConnection(hostname, port=port, timeout=timeout, context=ctx)
+                conn.sock = tls_sock
+            else:
+                conn = http.client.HTTPConnection(hostname, port=port, timeout=timeout)
+                conn.sock = sock
+
+            conn.request("GET", path, headers=req_headers)
+            resp = conn.getresponse()
+
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                if not loc:
+                    raise UnsafeURLError("Redirect response missing Location header.")
+                current_url = urllib.parse.urljoin(safe_url, loc)
+                continue
+
+            body = resp.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                raise UnsafeURLError(f"Response exceeded {max_bytes} bytes limit.")
+            return safe_url, body
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            elif sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    raise UnsafeURLError(f"Too many redirects (max {max_redirects}).")
+
+
+def scrape_public_url_pinned(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 10.0,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+) -> tuple[str, str]:
+    """
+    Fetches a public URL through connection-time IP-pinned `pinned_http_get()`
+    with redirect re-validation, timeout, and size limits (no unpinned fallback).
+    """
+    final_url, raw_body = pinned_http_get(
+        url,
+        headers=headers or {"User-Agent": "MAX-Desktop-Assistant/1.0"},
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+    return final_url, raw_body.decode("utf-8", errors="replace")
+
+
 def fetch_public_url(url: str, headers: Dict[str, str], timeout: float = 10.0) -> tuple[str, str]:
     """
-    Validates the URL against SSRF policy, then blocks outbound fetching until
-    connection-level DNS pinning is implemented to prevent TOCTOU DNS rebinding.
+    Fetches a public URL through connection-time IP-pinned `pinned_http_get()`
+    with redirect re-validation, TLS hostname verification, timeout, and size limits.
+    Never uses unpinned HTTP clients.
     """
-    validate_public_url(url)
-    raise UnsafeURLError(
-        "Outbound web scraping is temporarily disabled pending connection-level DNS-rebinding protection."
+    final_url, raw_body = pinned_http_get(
+        url,
+        headers=headers or {"User-Agent": "MAX-Desktop-Assistant/1.0"},
+        timeout=timeout,
+        max_bytes=MAX_RESPONSE_BYTES,
     )
+    return final_url, raw_body.decode("utf-8", errors="replace")
 
 
 class ScraperSkill:

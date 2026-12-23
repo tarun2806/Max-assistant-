@@ -23,12 +23,12 @@ class GroqClient:
     - Never logs API keys or full user prompts.
     """
 
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, vision_model: Optional[str] = None):
         self.api_key = api_key if api_key is not None else os.getenv("GROQ_API_KEY")
         self.base_url = "https://api.groq.com/openai/v1"
         self.assistant_model = "llama-3.1-8b-instant"
         self.reasoning_model = "llama-3.3-70b-versatile"
-        self.vision_model = "llama-3.2-11b-vision-preview"
+        self.vision_model = vision_model or os.getenv("MAX_GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 
         self.system_prompt = """
         You are MAX, a helpful, concise, macOS-first personal AI desktop assistant.
@@ -176,11 +176,24 @@ class GroqClient:
         prompt: str = "What do you see in this image?",
         extra_context: str = "",
         timeout_s: float = 45.0,
+        mime_type: Optional[str] = None,
     ) -> str:
-        """Analyzes an image using Groq's vision model."""
+        """Analyzes an image using Groq's vision model with validated magic-byte MIME detection."""
+        import base64 as _b64
+        from core.vision.types import ALLOWED_IMAGE_MIMES, detect_image_mime
+
         headers = self._headers()
-        if "," in base64_image:
-            base64_image = base64_image.split(",", 1)[1]
+        raw_b64 = base64_image.split(",", 1)[1] if "," in base64_image else base64_image
+        try:
+            raw_bytes = _b64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise GroqAPIError("Invalid base64 image payload.") from exc
+
+        detected_mime = detect_image_mime(raw_bytes)
+        if detected_mime not in ALLOWED_IMAGE_MIMES:
+            raise GroqAPIError("Unsupported or invalid image MIME type. Allowed: JPEG, PNG, WebP.")
+
+        resolved_mime = detected_mime
 
         system_msg = "You are MAX's Optical Cortex. Analyze the image accurately and concisely."
         if extra_context:
@@ -196,7 +209,7 @@ class GroqClient:
                         {"type": "text", "text": prompt},
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
+                            "image_url": {"url": f"data:{resolved_mime};base64,{raw_b64}"},
                         },
                     ],
                 },
@@ -212,7 +225,12 @@ class GroqClient:
                 )
                 response.raise_for_status()
                 data = response.json()
-                return data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                text = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                if not text:
+                    raise GroqAPIError("Groq vision API returned an empty response.")
+                return text
+        except GroqAPIError:
+            raise
         except httpx.TimeoutException as exc:
             raise GroqAPIError(f"Groq vision timed out after {timeout_s:.1f}s.") from exc
         except httpx.HTTPStatusError as exc:

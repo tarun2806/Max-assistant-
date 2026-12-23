@@ -1,45 +1,65 @@
+import asyncio
+import logging
+import os
+import re
+import time
+from typing import Any, Dict, Optional
+
+import cv2
+
+from core.agent_bus import AgentBus
+from core.config import DATA_DIR
 from core.passive_vision import PassiveVisionController
 
-# ... existing imports ...
+logger = logging.getLogger("VISION_AGENT")
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
+
 
 class VisionAgent:
     """
-    MAX OS v4.5 Vision Agent (Visual Cortex)
-    Responsibility: Real-time object detection and frame analysis.
+    MAX OS Vision Agent (Visual Cortex).
+    Camera capture is strictly opt-in (never auto-started on boot).
+    Snapshot files are anchored under DATA_DIR/vision_cache with sanitized IDs.
     """
+
     def __init__(self, bus: AgentBus):
         self.bus = bus
         self.active = False
-        self.interval = 1.0 # Check 1fps (Passive Controller handles actual processing gate)
-        self.stream_task = None
+        self.interval = 1.0
+        self.stream_task: Optional[asyncio.Future] = None
         self.model = None
         self.passive_ctrl = PassiveVisionController()
-        
-        # ... existing init ...
+        self.cache_dir = DATA_DIR / "vision_cache"
 
-    # ... existing start_stream ...
+        self.bus.subscribe("START_VISION", self.start_stream)
+        self.bus.subscribe("STOP_VISION", self.stop_stream)
+        self.bus.subscribe("VISION_SNAPSHOT_REQUEST", self.handle_snapshot)
+
+    def start_stream(self, payload: Dict[str, Any]):
+        if self.active:
+            return
+        self.active = True
+        if self.bus.loop and self.bus.loop.is_running():
+            self.stream_task = asyncio.run_coroutine_threadsafe(self._stream_loop(), self.bus.loop)
+        logger.info("VisionAgent: Explicit camera stream started.")
 
     async def _stream_loop(self):
-        """Active detection loop. Optimized by PassiveVisionController."""
         cap = cv2.VideoCapture(0)
-        
-        # Warmup
-        if cap.isOpened():
-            logger.info("👀 Vision: Camera Warmup...")
-            for _ in range(5): cap.read()
-            
-        while self.active:
-            try:
-                ret, frame = cap.read()
-                if not ret:
-                    await asyncio.sleep(1)
-                    continue
-
-                # 1. Cheap Check: Motion Detection
-                if self.passive_ctrl.should_run_inference(frame):
-                    
-                    # 2. Expensive Check: YOLO Inference
-                    if self.model:
+        try:
+            if not cap.isOpened():
+                logger.warning("VisionAgent: Camera unavailable or permission denied.")
+                self.active = False
+                return
+            for _ in range(5):
+                cap.read()
+            while self.active:
+                try:
+                    ret, frame = cap.read()
+                    if not ret:
+                        await asyncio.sleep(1.0)
+                        continue
+                    if self.passive_ctrl.should_run_inference(frame) and self.model:
                         results = self.model(frame, verbose=False)
                         detected = []
                         for r in results:
@@ -49,83 +69,72 @@ class VisionAgent:
                                 conf = float(box.conf[0])
                                 if conf > 0.5:
                                     detected.append({"object": name, "confidence": conf})
-
-                        # 3. Filter Events: Semantic Throttling
                         semantic_events = self.passive_ctrl.summarize_inference(detected)
-                        
                         if semantic_events:
-                            logger.info(f"👀 Vision Event: {[e['object'] for e in semantic_events]}")
                             self.bus.emit("VISION_EVENTS", {
                                 "events": semantic_events,
-                                "timestamp": time.time()
+                                "timestamp": time.time(),
                             })
-                            
-                            # Bridge to Cognition (Passive Context)
-                            summary_text = ", ".join([e['object'] for e in semantic_events])
+                            summary_text = ", ".join(e["object"] for e in semantic_events)
                             self.bus.emit("VISION_SIGNAL", {
                                 "summary": f"Observed: {summary_text}",
-                                "timestamp": time.time()
+                                "timestamp": time.time(),
                             })
-                            
-                            # Also emit raw detection for UI viz if needed
-                            self.bus.emit("VISION_OBJECTS_DETECTED", {
-                                "objects": detected,
-                                "timestamp": time.time()
-                            })
+                    await asyncio.sleep(self.interval)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.error("Vision loop error: %s", type(exc).__name__)
+                    await asyncio.sleep(5.0)
+        finally:
+            cap.release()
+            self.active = False
 
-                await asyncio.sleep(self.interval)
-            except Exception as e:
-                logger.error(f"❌ Vision Loop Error: {e}")
-                await asyncio.sleep(5)
-        
-        cap.release()
-
-    def stop_stream(self, payload: Dict[str, Any]):
+    def stop_stream(self, payload: Optional[Dict[str, Any]] = None):
         self.active = False
-        logger.info("👀 VisionAgent: Visual Cortex Deactivated.")
+        if self.stream_task is not None and not self.stream_task.done():
+            try:
+                self.stream_task.cancel()
+            except Exception:
+                pass
+        self.stream_task = None
+        logger.info("VisionAgent: Visual Cortex Deactivated.")
+
+    def stop(self):
+        """Lifecycle cleanup hook for ResourceRegistry."""
+        self.stop_stream()
 
     def handle_snapshot(self, payload: Dict[str, Any]):
-        req_id = payload.get("request_id")
-        logger.info(f"📸 VisionAgent: Snapshot requested for {req_id}")
-        
+        raw_id = str(payload.get("request_id") or f"snap_{int(time.time())}")
+        safe_id = _SAFE_ID_RE.sub("_", raw_id)[:48] or "snapshot"
+
         cap = cv2.VideoCapture(0)
-        ret, frame = cap.read()
-        cap.release()
+        try:
+            if not cap.isOpened():
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": "Camera is unavailable or permission was denied.",
+                    "error": "camera_unavailable",
+                    "request_id": payload.get("request_id"),
+                })
+                return
+            ret, frame = cap.read()
+        finally:
+            cap.release()
 
         if ret:
-            # Save temporary frame
-            temp_path = f"logs/snapshot_{req_id}.jpg"
-            cv2.imwrite(temp_path, frame)
-            
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            target = (self.cache_dir / f"snapshot_{safe_id}.jpg").resolve(strict=False)
+            root = self.cache_dir.resolve(strict=False)
+            if os.path.commonpath([str(target), str(root)]) != str(root):
+                logger.warning("VisionAgent: blocked invalid snapshot path.")
+                return
+            cv2.imwrite(str(target), frame)
             self.bus.emit("VISION_FRAME_AVAILABLE", {
                 "source": "camera_0",
                 "timestamp": time.time(),
-                "file_path": temp_path,
-                "request_id": req_id
+                "file_path": str(target),
+                "request_id": payload.get("request_id"),
             })
-
-    def export_colab_script(self, payload: Dict[str, Any]):
-        """Generates a Colab-compatible detection script for the user."""
-        script_content = """
-# MAX OS v4.5 Efficient Vision Offloader (Colab)
-!pip install ultralytics
-from ultralytics import YOLO
-import cv2
-from google.colab.patches import cv2_imshow
-
-model = YOLO('yolov8n.pt')
-# ... code for remote processing ...
-print("Colab Vision Engine Ready.")
-"""
-        filepath = os.path.expanduser("~/Desktop/max_vision_colab.ipynb")
-        # In a real scenario, we'd generate a proper .ipynb file
-        with open(filepath, "w") as f:
-            f.write(script_content)
-            
-        self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-            "text": "I've exported an efficient Colab notebook script to your Desktop for heavy-duty vision processing, Sir.",
-            "request_id": payload.get("request_id")
-        })
 
     def heartbeat(self):
         self.bus.emit("AGENT_HEARTBEAT", {"agent": "vision_agent"})

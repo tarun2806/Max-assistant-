@@ -79,6 +79,24 @@ class GUISkill:
             })
             return
 
+        # Screen-bounds validation (fail closed if screen size unavailable)
+        try:
+            screen_w, screen_h = pyautogui.size()
+            if not (0 <= x < screen_w and 0 <= y < screen_h):
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": f"Coordinates ({x}, {y}) are outside screen bounds ({screen_w}x{screen_h}).",
+                    "error": "out_of_bounds",
+                    "request_id": request_id,
+                })
+                return
+        except Exception:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Unable to determine screen bounds; click rejected for safety.",
+                "error": "bounds_unavailable",
+                "request_id": request_id,
+            })
+            return
+
         target = f"{x},{y}x{clicks}"
         perm = permission_manager.check(
             PermissionAction(

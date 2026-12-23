@@ -11,6 +11,9 @@ import AssistantOrb from '../components/AssistantOrb';
 import { useAssistantState } from '../hooks/useAssistantState';
 import useWebSocket from '../hooks/useWebSocket';
 import useVoiceStatus from '../hooks/useVoiceStatus';
+import useVision from '../hooks/useVision';
+import useComputerControl from '../hooks/useComputerControl';
+import useMemory from '../hooks/useMemory';
 import { PerformanceContext } from '../state/PerformanceContext';
 import MaxMainLayout from '../layouts/MaxMainLayout';
 
@@ -21,7 +24,8 @@ const getApiBaseUrl = () => {
 };
 
 const API_BASE_URL = getApiBaseUrl();
-const AUTH_TOKEN = import.meta.env.VITE_MAX_ACCESS_TOKEN || "";
+// Never embed a static bearer token in production builds; native desktop host mediates auth in prod.
+const AUTH_TOKEN = import.meta.env.DEV ? (import.meta.env.VITE_MAX_ACCESS_TOKEN || "") : "";
 const WS_URL = `${API_BASE_URL.replace('http', 'ws')}/ws`;
 const WS_TICKET_URL = `${API_BASE_URL}/ws/ticket`;
 const HEALTH_URL = `${API_BASE_URL}/status`;
@@ -215,7 +219,7 @@ const Transcript = memo(({ messages, scrollRef, inputText, setInputText, execute
 ));
 
 const CenterControls = memo(({ onStart, onMicToggle, onCamToggle, isMicActive, isCamActive }) => (
-    <div className="center-controls flex items-center justify-center gap-6 w-full">
+    <div className="flex items-center justify-center gap-6 w-full pt-1">
         <button 
             onClick={onCamToggle}
             className={`p-4 rounded-full border transition-colors duration-300 ${
@@ -252,7 +256,21 @@ const CenterControls = memo(({ onStart, onMicToggle, onCamToggle, isMicActive, i
 
 const Home = () => {
     const { state, updateKernelState } = useAssistantState();
-    const { voiceState, applyWsVoiceState, toggleMute, stopVoice, interruptVoice } = useVoiceStatus(API_BASE_URL);
+    const { voiceState, applyWsVoiceState, startVoice, toggleMute, stopVoice, interruptVoice } = useVoiceStatus(API_BASE_URL);
+    const {
+        previewUrl, loading: visionLoading, result: visionResult, error: visionError,
+        selectFile, clearSelection, analyzeImage, captureScreenshot,
+    } = useVision(API_BASE_URL);
+    const { controlState, approvePending, cancelControl } = useComputerControl(API_BASE_URL);
+    const {
+        memoryStatus, memories, query: memoryQuery, setQuery: setMemoryQuery,
+        loading: memoryLoading, error: memoryError, clearToken: memoryClearToken,
+        refreshMemory, updateMemory, deleteMemory, toggleMemory, requestClearAll, cancelClearAll,
+    } = useMemory(API_BASE_URL);
+    const [showMemory, setShowMemory] = useState(false);
+    const [editingMemoryId, setEditingMemoryId] = useState(null);
+    const [editingMemoryText, setEditingMemoryText] = useState('');
+    const [confirmDeleteId, setConfirmDeleteId] = useState(null);
     const { updateTelemetry, updateAudioLevel, audioLevel } = useContext(PerformanceContext);
     const [messages, setMessages] = useState([]);
     const [inputText, setInputText] = useState("");
@@ -320,7 +338,13 @@ const Home = () => {
         setMessages(prev => [...prev, { id: getUniqueId(), text, sender: 'user', timestamp }]);
         setInputText("");
         try { await axios.post(`${API_BASE_URL}/input`, { text }); }
-        catch (err) { setMessages(prev => [...prev, { id: getUniqueId(), text: "Connection Fault.", sender: 'assistant', isError: true }]); }
+        catch (err) {
+            const status = err?.response?.status;
+            const msg = (status === 401 || status === 403)
+                ? "Authentication required (set VITE_MAX_ACCESS_TOKEN in frontend/.env.local)."
+                : "Connection Fault.";
+            setMessages(prev => [...prev, { id: getUniqueId(), text: msg, sender: 'assistant', isError: true }]);
+        }
     }, [getUniqueId]);
 
     const handleWsMessage = useCallback((data) => {
@@ -397,18 +421,27 @@ const Home = () => {
                 </>
             }
             CenterPanelContent={
-                <>
-                    <div className="absolute top-8 flex items-center gap-2 opacity-50">
+                <div className="flex flex-col items-center justify-between h-full w-full py-6 px-4 overflow-hidden">
+                    <div className="flex items-center gap-2 opacity-50 shrink-0">
                         <Command size={14} className="text-[#d4af37]" />
                         <span className="text-[10px] font-black tracking-[0.4em] text-[#d4af37] uppercase">CORE SYSTEM</span>
                     </div>
-                    <AssistantOrb state={getOrbState()} audioLevel={audioLevel} size={400} />
-                    <div className="center-controls flex flex-col items-center gap-3">
-                        <div className="flex items-center gap-3 text-[10px] tracking-widest uppercase">
-                            <span className="text-white/60">
+                    <div className="flex-1 flex items-center justify-center min-h-0">
+                        <AssistantOrb state={getOrbState()} audioLevel={audioLevel} size={340} />
+                    </div>
+                    <div className="flex flex-col items-center gap-2.5 w-full max-w-xl shrink-0">
+                        <div className="flex flex-wrap items-center justify-center gap-2 text-[10px] tracking-widest uppercase">
+                            <span className="text-white/60 whitespace-nowrap mr-1">
                                 VOICE: {voiceState.available ? voiceState.state : 'UNAVAILABLE'}
                                 {voiceState.muted ? ' (MUTED)' : ''}
                             </span>
+                            <button
+                                onClick={startVoice}
+                                aria-label="Start voice listening"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                START
+                            </button>
                             <button
                                 onClick={toggleMute}
                                 aria-label="Toggle voice mute"
@@ -434,6 +467,219 @@ const Home = () => {
                         {voiceState.last_error && (
                             <div className="text-[10px] text-amber-400/90">{voiceState.last_error}</div>
                         )}
+                        <div className="flex items-center gap-2 text-[10px] tracking-widest uppercase">
+                            <label className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white cursor-pointer">
+                                IMAGE
+                                <input
+                                    type="file"
+                                    accept="image/jpeg,image/png,image/webp"
+                                    className="hidden"
+                                    onChange={(e) => selectFile(e.target.files?.[0] || null)}
+                                />
+                            </label>
+                            <button
+                                onClick={() => analyzeImage(inputText || 'Describe what you see.')}
+                                disabled={visionLoading || !previewUrl}
+                                aria-label="Analyze selected image"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white disabled:opacity-30"
+                            >
+                                {visionLoading ? 'ANALYZING' : 'ANALYZE'}
+                            </button>
+                            {previewUrl && (
+                                <button
+                                    onClick={clearSelection}
+                                    aria-label="Clear selected image"
+                                    className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                                >
+                                    CLEAR
+                                </button>
+                            )}
+                            <button
+                                onClick={captureScreenshot}
+                                disabled={visionLoading}
+                                aria-label="Capture screenshot"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white disabled:opacity-30"
+                            >
+                                SCREENSHOT
+                            </button>
+                        </div>
+                        {previewUrl && (
+                            <img src={previewUrl} alt="Selected visual input" className="h-12 rounded border border-white/15 object-cover" />
+                        )}
+                        {visionError && (
+                            <div className="text-[10px] text-amber-400/90 max-w-xs text-center">{visionError}</div>
+                        )}
+                        {visionResult && (visionResult.ocr_text || visionResult.description) && (
+                            <div className="text-[10px] text-white/70 max-w-xs truncate">
+                                {visionResult.description || `OCR: ${visionResult.ocr_text}`}
+                            </div>
+                        )}
+                        {controlState.state !== 'idle' && (
+                            <div className="flex items-center gap-2 text-[10px] tracking-widest uppercase">
+                                <span className="px-2 py-1 rounded border border-white/10 text-white/60">
+                                    CONTROL: {controlState.state.replace('_', ' ')}
+                                </span>
+                                {controlState.state === 'awaiting_approval' && (
+                                    <button
+                                        onClick={approvePending}
+                                        aria-label="Approve pending action"
+                                        className="px-2 py-1 rounded border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10"
+                                    >
+                                        APPROVE
+                                    </button>
+                                )}
+                                {(controlState.state === 'awaiting_approval' || controlState.state === 'executing' || controlState.state === 'requested') && (
+                                    <button
+                                        onClick={cancelControl}
+                                        aria-label="Cancel computer control action"
+                                        className="px-2 py-1 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10"
+                                    >
+                                        CANCEL
+                                    </button>
+                                )}
+                            </div>
+                        )}
+                        <div className="flex items-center gap-2 text-[10px] tracking-widest uppercase">
+                            <button
+                                onClick={() => {
+                                    const next = !showMemory;
+                                    setShowMemory(next);
+                                    if (next) refreshMemory(memoryQuery);
+                                }}
+                                aria-label="Toggle personal memory panel"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                MEMORY ({memoryStatus.count})
+                            </button>
+                            <button
+                                onClick={toggleMemory}
+                                aria-label="Toggle memory recording"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                {memoryStatus.enabled ? 'ON' : 'OFF'}
+                            </button>
+                        </div>
+                        {showMemory && (
+                            <div className="w-72 p-2 rounded border border-white/10 bg-black/60 text-[10px] text-white/80 flex flex-col gap-1.5">
+                                <div className="flex items-center gap-1">
+                                    <input
+                                        value={memoryQuery}
+                                        onChange={(e) => setMemoryQuery(e.target.value)}
+                                        placeholder="Search memories..."
+                                        className="flex-1 bg-white/5 border border-white/10 rounded px-2 py-0.5 text-[10px] text-white outline-none"
+                                    />
+                                    <button
+                                        onClick={() => refreshMemory(memoryQuery)}
+                                        className="px-2 py-0.5 rounded border border-white/15 hover:text-white"
+                                    >
+                                        FIND
+                                    </button>
+                                </div>
+                                {memoryError && <div className="text-amber-400">{memoryError}</div>}
+                                <div className="max-h-28 overflow-y-auto flex flex-col gap-1">
+                                    {memoryLoading ? (
+                                        <div className="text-white/40">Loading memories...</div>
+                                    ) : memories.length === 0 ? (
+                                        <div className="text-white/40">No matching memories.</div>
+                                    ) : (
+                                        memories.map((m) => (
+                                            <div key={m.id} className="flex flex-col gap-1 bg-white/5 rounded px-2 py-1">
+                                                {editingMemoryId === m.id ? (
+                                                    <div className="flex items-center gap-1">
+                                                        <input
+                                                            value={editingMemoryText}
+                                                            onChange={(e) => setEditingMemoryText(e.target.value)}
+                                                            aria-label="Edit memory content"
+                                                            className="flex-1 bg-black/50 border border-white/20 rounded px-1.5 py-0.5 text-[10px] text-white outline-none"
+                                                        />
+                                                        <button
+                                                            onClick={async () => {
+                                                                const ok = await updateMemory(m.id, editingMemoryText);
+                                                                if (ok) {
+                                                                    setEditingMemoryId(null);
+                                                                    setEditingMemoryText('');
+                                                                }
+                                                            }}
+                                                            className="text-emerald-400 hover:text-emerald-300"
+                                                        >
+                                                            SAVE
+                                                        </button>
+                                                        <button
+                                                            onClick={() => {
+                                                                setEditingMemoryId(null);
+                                                                setEditingMemoryText('');
+                                                            }}
+                                                            className="text-white/50 hover:text-white"
+                                                        >
+                                                            NO
+                                                        </button>
+                                                    </div>
+                                                ) : (
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="truncate">{m.content}</span>
+                                                        <div className="flex items-center gap-1.5 shrink-0">
+                                                            <button
+                                                                onClick={() => {
+                                                                    setEditingMemoryId(m.id);
+                                                                    setEditingMemoryText(m.content);
+                                                                    setConfirmDeleteId(null);
+                                                                }}
+                                                                aria-label={`Edit memory ${m.id}`}
+                                                                className="text-white/60 hover:text-white"
+                                                            >
+                                                                EDIT
+                                                            </button>
+                                                            {confirmDeleteId === m.id ? (
+                                                                <>
+                                                                    <button
+                                                                        onClick={() => {
+                                                                            setConfirmDeleteId(null);
+                                                                            deleteMemory(m.id);
+                                                                        }}
+                                                                        aria-label={`Confirm delete memory ${m.id}`}
+                                                                        className="text-red-400 hover:text-red-300"
+                                                                    >
+                                                                        YES
+                                                                    </button>
+                                                                    <button
+                                                                        onClick={() => setConfirmDeleteId(null)}
+                                                                        className="text-white/50 hover:text-white"
+                                                                    >
+                                                                        NO
+                                                                    </button>
+                                                                </>
+                                                            ) : (
+                                                                <button
+                                                                    onClick={() => setConfirmDeleteId(m.id)}
+                                                                    aria-label={`Delete memory ${m.id}`}
+                                                                    className="text-red-400/80 hover:text-red-300"
+                                                                >
+                                                                    DEL
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))
+                                    )}
+                                </div>
+                                <div className="flex items-center justify-between pt-1 border-t border-white/10">
+                                    <span className="text-white/40">{memoryStatus.encrypted ? 'AES' : 'LOCKED'} / {memoryStatus.key_source}</span>
+                                    <div className="flex gap-1">
+                                        {memoryClearToken && (
+                                            <button onClick={cancelClearAll} className="px-1.5 py-0.5 rounded border border-white/20 text-white/60">NO</button>
+                                        )}
+                                        <button
+                                            onClick={requestClearAll}
+                                            className="px-1.5 py-0.5 rounded border border-red-500/40 text-red-400"
+                                        >
+                                            {memoryClearToken ? 'CONFIRM CLEAR' : 'CLEAR ALL'}
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
                         <CenterControls 
                             onStart={() => window.location.reload()} 
                             onMicToggle={toggleVoice}
@@ -442,7 +688,7 @@ const Home = () => {
                             isCamActive={isCameraActive}
                         />
                     </div>
-                </>
+                </div>
             }
             RightPanelContent={
                 <Transcript 

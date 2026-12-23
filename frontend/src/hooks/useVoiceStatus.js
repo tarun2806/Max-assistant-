@@ -38,6 +38,18 @@ export function useVoiceStatus(apiBaseUrl) {
         }));
     }, []);
 
+    const startVoice = useCallback(async () => {
+        try {
+            const res = await axios.post(`${apiBaseUrl}/voice/start`, {}, { timeout: 5000 });
+            if (res.data) {
+                setVoiceState(prev => ({ ...prev, ...res.data, available: true, last_error: null }));
+            }
+        } catch (err) {
+            const detail = err?.response?.data?.detail || 'Unable to start voice listening';
+            setVoiceState(prev => ({ ...prev, last_error: detail }));
+        }
+    }, [apiBaseUrl]);
+
     const toggleMute = useCallback(async () => {
         try {
             const nextMuted = !voiceState.muted;
@@ -90,6 +102,7 @@ export function useVoiceStatus(apiBaseUrl) {
         voiceState,
         refresh,
         applyWsVoiceState,
+        startVoice,
         toggleMute,
         stopVoice,
         interruptVoice,

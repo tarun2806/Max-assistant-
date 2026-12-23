@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
@@ -320,6 +320,541 @@ async def receive_vision(request: VisionRequest):
     return {"status": "optical_link_engaged"}
 
 
+@app.post("/vision/ocr", dependencies=[Depends(verify_token)])
+async def vision_ocr(file: UploadFile = File(...)):
+    """Runs local macOS Vision OCR on a validated uploaded image (no cloud upload)."""
+    from core.vision import VisualIntelligenceEngine, VisualValidationError
+
+    content = await file.read(10 * 1024 * 1024 + 1)
+    engine = VisualIntelligenceEngine()
+    try:
+        visual_input = engine.create_input(content, source="http_ocr")
+    except VisualValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    try:
+        detections = engine.run_native_ocr(visual_input.data)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+    return {
+        "status": "ok",
+        "mime_type": visual_input.mime_type,
+        "width": visual_input.width,
+        "height": visual_input.height,
+        "text": "\n".join(d["text"] for d in detections if d.get("text")),
+        "detections": detections,
+    }
+
+
+@app.post("/vision/analyze", dependencies=[Depends(verify_token)])
+async def vision_analyze(file: UploadFile = File(...), prompt: str = "Describe what you see."):
+    """Validates image bytes and runs local OCR + policy-gated vision analysis."""
+    from core.vision import VisualAnalysisRequest, VisualIntelligenceEngine, VisualValidationError
+    from core.llm_orchestrator import LLMOrchestrator
+
+    content = await file.read(10 * 1024 * 1024 + 1)
+    orch = getattr(app.state, "llm_orchestrator", None) or LLMOrchestrator()
+    engine = VisualIntelligenceEngine(model_router=orch.router)
+    try:
+        visual_input = engine.create_input(content, source="http_upload")
+    except VisualValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    result = await engine.analyze(VisualAnalysisRequest(
+        visual_input=visual_input,
+        prompt=prompt,
+        run_ocr=True,
+        run_vision_model=True,
+    ))
+    return {
+        "status": "ok" if not result.error else "partial",
+        "source_type": result.source_type.value,
+        "ocr_text": result.ocr_text,
+        "detections": result.ocr_detections,
+        "description": result.description,
+        "provider": result.provider,
+        "error": result.error,
+    }
+
+
+@app.post("/vision/screenshot", dependencies=[Depends(verify_token)])
+async def vision_screenshot():
+    """Explicit user-triggered screenshot capture gated by PermissionManager."""
+    from core.config import DATA_DIR
+    from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+    from core.platform import get_platform_adapter
+
+    perm = permission_manager.check(PermissionAction(
+        tool_id="vision",
+        action="capture_screen",
+        risk_level=RiskLevel.READ_ONLY,
+        target="screen",
+    ))
+    if perm.decision != PermissionDecision.ALLOW:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=perm.reason)
+
+    cache_dir = DATA_DIR / "vision_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out_path = str((cache_dir / f"screen_{os.urandom(6).hex()}.png").resolve(strict=False))
+
+    try:
+        adapter = get_platform_adapter()
+        adapter.capture_screenshot(out_path)
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"Screenshot failed: {exc}")
+
+    return {"status": "ok", "path": out_path}
+
+
+# --- Computer Control API (Phase 6B) ---
+
+_control_state_lock = threading.Lock()
+_pending_control_actions: Dict[str, Dict[str, Any]] = {}
+_control_states: Dict[str, Dict[str, Any]] = {}
+_control_sessions: Dict[str, float] = {}
+CONTROL_SESSION_TTL_S = 3600.0
+
+
+@app.post("/control/session", dependencies=[Depends(verify_token)])
+async def issue_control_session():
+    """Issues a server-generated, expiring opaque control session identifier."""
+    sid = f"ctrl_{secrets.token_urlsafe(16)}"
+    now = time.time()
+    with _control_state_lock:
+        expired = [k for k, exp in _control_sessions.items() if now > exp]
+        for k in expired:
+            _control_sessions.pop(k, None)
+        _control_sessions[sid] = now + CONTROL_SESSION_TTL_S
+    return {"session_id": sid, "expires_in": CONTROL_SESSION_TTL_S}
+
+
+def _default_control_state() -> Dict[str, Any]:
+    return {
+        "state": "idle",
+        "action": None,
+        "message": "",
+        "audit_id": None,
+        "confirmation_token": None,
+        "updated_at": 0.0,
+    }
+
+
+class ControlActionRequest(BaseModel):
+    action: str
+    params: Dict[str, Any] = {}
+    session_id: Optional[str] = None
+    confirmation_token: Optional[str] = None
+
+
+class ControlConfirmRequest(BaseModel):
+    decision: str  # "approve" | "cancel"
+    confirmation_token: str
+    session_id: Optional[str] = None
+    # Legacy optional fields ignored on approve (server uses frozen pending params)
+    action: Optional[str] = None
+    params: Dict[str, Any] = {}
+
+
+class ControlCancelRequest(BaseModel):
+    session_id: Optional[str] = None
+    op_id: Optional[str] = None
+
+
+def _set_control_state(
+    state: str,
+    action: Optional[str],
+    message: str,
+    audit_id: Optional[str] = None,
+    confirmation_token: Optional[str] = None,
+    session_id: str = "",
+) -> Dict[str, Any]:
+    sid = (session_id or "").strip()
+    with _control_state_lock:
+        entry = _control_states.get(sid) or _default_control_state()
+        entry.update({
+            "state": state,
+            "action": action,
+            "message": message,
+            "audit_id": audit_id,
+            "confirmation_token": confirmation_token,
+            "updated_at": time.time(),
+        })
+        _control_states[sid] = entry
+        return dict(entry)
+
+
+def _dispatch_control_action(action: str, params: Dict[str, Any], confirmation_token: Optional[str] = None, session_id: str = ""):
+    from core.control import get_computer_controller
+
+    ctrl = get_computer_controller()
+    if action == "launch_app":
+        return ctrl.launch_app(params.get("app_name", ""), confirmation_token=confirmation_token)
+    if action == "close_app":
+        return ctrl.close_app(params.get("app_name", ""), confirmation_token=confirmation_token)
+    if action == "click":
+        return ctrl.click(
+            params.get("x"),
+            params.get("y"),
+            button=params.get("button", "left"),
+            clicks=int(params.get("clicks", 1)),
+            confirmation_token=confirmation_token,
+        )
+    if action == "scroll":
+        return ctrl.scroll(params.get("amount", 0), confirmation_token=confirmation_token)
+    if action == "type_text":
+        return ctrl.type_text(params.get("text", ""), confirmation_token=confirmation_token)
+    if action == "hotkey":
+        keys = params.get("keys", [])
+        return ctrl.hotkey(tuple(keys), confirmation_token=confirmation_token)
+    if action == "list_dir":
+        return ctrl.list_dir(params.get("path", ""))
+    if action == "read_file":
+        return ctrl.read_file(params.get("path", ""))
+    if action == "move_file":
+        return ctrl.move_file(params.get("src", ""), params.get("dst", ""), confirmation_token=confirmation_token, session_id=session_id)
+    if action == "delete_file":
+        return ctrl.delete_file(params.get("path", ""), confirmation_token=confirmation_token, session_id=session_id)
+    if action == "run_command":
+        return ctrl.run_command(
+            params.get("args", []),
+            cwd=params.get("cwd"),
+            timeout_s=float(params.get("timeout_s", 5.0)),
+            session_id=session_id,
+            op_id=params.get("op_id"),
+        )
+    if action == "open_url":
+        return ctrl.open_url(params.get("url", ""), redirect_chain=params.get("redirect_chain"))
+    return None
+
+
+def _resolve_trusted_session(
+    client_session_id: Optional[str],
+    x_native_host_token: Optional[str],
+) -> str:
+    """
+    Strictly requires a valid X-Native-Host-Token issued by NativeHostSessionBroker.
+    Never accepts a client-supplied session_id as proof of identity.
+    """
+    del client_session_id  # Intentionally ignored; identity comes solely from broker
+    if not x_native_host_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="X-Native-Host-Token header is required.",
+        )
+    from core.control import get_native_host_broker
+
+    trusted = get_native_host_broker().validate_session(x_native_host_token)
+    if trusted is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired, or revoked native host session token.",
+        )
+    return trusted
+
+
+@app.get("/control/status", dependencies=[Depends(verify_token)])
+async def control_status(
+    session_id: Optional[str] = Query(default=None),
+    x_native_host_token: Optional[str] = Header(default=None),
+):
+    """Returns caller session's computer-control state and pending confirmation metadata."""
+    from core.control import get_computer_controller
+    from core.permissions import permission_manager
+
+    sid = _resolve_trusted_session(session_id, x_native_host_token)
+    with _control_state_lock:
+        snapshot = dict(_control_states.get(sid) or _default_control_state())
+    # Never expose raw tokens from GET /control/status
+    snapshot.pop("confirmation_token", None)
+    snapshot["pending_confirmations"] = permission_manager.list_pending(session_id=sid)
+    snapshot["active_operations"] = get_computer_controller().active_operation_ids(session_id=sid)
+    return snapshot
+
+
+@app.post("/control/action", dependencies=[Depends(verify_token)])
+async def control_action(
+    req: ControlActionRequest,
+    x_native_host_token: Optional[str] = Header(default=None),
+):
+    """Executes a permission-gated ComputerController action."""
+    import copy
+
+    sid = _resolve_trusted_session(req.session_id, x_native_host_token)
+    _set_control_state("requested", req.action, f"Requested {req.action}.", session_id=sid)
+    frozen_params = copy.deepcopy(req.params)
+    res = _dispatch_control_action(req.action, frozen_params, confirmation_token=req.confirmation_token, session_id=sid)
+    if res is None:
+        _set_control_state("failed", req.action, "Unsupported computer-control action.", session_id=sid)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported computer-control action.")
+
+    if res.ok:
+        state_snap = _set_control_state("completed", res.action, res.message, audit_id=res.audit_id, session_id=sid)
+    elif res.error == "confirmation_required":
+        if res.confirmation_token:
+            with _control_state_lock:
+                _pending_control_actions[res.confirmation_token] = {
+                    "action": req.action,
+                    "params": frozen_params,
+                    "session_id": sid,
+                }
+        state_snap = _set_control_state(
+            "awaiting_approval", res.action, res.message,
+            audit_id=res.audit_id, confirmation_token=res.confirmation_token, session_id=sid,
+        )
+    elif res.error == "cancelled":
+        state_snap = _set_control_state("cancelled", res.action, res.message, audit_id=res.audit_id, session_id=sid)
+    else:
+        state_snap = _set_control_state("failed", res.action, res.message, audit_id=res.audit_id, session_id=sid)
+
+    return {
+        "ok": res.ok,
+        "state": state_snap["state"],
+        "action": res.action,
+        "message": res.message,
+        "data": res.data,
+        "error": res.error,
+        "audit_id": res.audit_id,
+        "confirmation_token": res.confirmation_token,
+    }
+
+
+@app.post("/control/confirm", dependencies=[Depends(verify_token)])
+async def control_confirm(
+    req: ControlConfirmRequest,
+    x_native_host_token: Optional[str] = Header(default=None),
+):
+    """
+    Approves and executes the immutable server-side pending action bound to the token
+    and session_id (ignores client-resubmitted action/params), or revokes/cancels it.
+    """
+    from core.permissions import permission_manager
+
+    sid = _resolve_trusted_session(req.session_id, x_native_host_token)
+    if req.decision == "cancel":
+        permission_manager.revoke_confirmation(req.confirmation_token)
+        with _control_state_lock:
+            _pending_control_actions.pop(req.confirmation_token, None)
+        state_snap = _set_control_state("cancelled", req.action, "Action cancelled by user.", session_id=sid)
+        return {"ok": False, "state": state_snap["state"], "message": "Action cancelled by user."}
+
+    if req.decision != "approve":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid confirmation request.")
+
+    with _control_state_lock:
+        frozen = _pending_control_actions.pop(req.confirmation_token, None)
+
+    if frozen is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pending confirmation not found or already consumed.")
+    if frozen["session_id"] != sid:
+        # Cross-session confirmation attempt rejected and token revoked
+        permission_manager.revoke_confirmation(req.confirmation_token)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Confirmation token does not belong to this session.")
+
+    frozen_action = frozen["action"]
+    frozen_params = frozen["params"]
+    _set_control_state("approved", frozen_action, "Approved by user; executing.", session_id=sid)
+    _set_control_state("executing", frozen_action, f"Executing {frozen_action}.", session_id=sid)
+    res = _dispatch_control_action(
+        frozen_action, frozen_params,
+        confirmation_token=req.confirmation_token,
+        session_id=frozen["session_id"],
+    )
+    if res is None:
+        _set_control_state("failed", frozen_action, "Unsupported computer-control action.", session_id=sid)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported computer-control action.")
+
+    final_state = "completed" if res.ok else ("cancelled" if res.error == "cancelled" else "failed")
+    _set_control_state(final_state, res.action, res.message, audit_id=res.audit_id, session_id=sid)
+    return {
+        "ok": res.ok,
+        "state": final_state,
+        "action": res.action,
+        "message": res.message,
+        "data": res.data,
+        "error": res.error,
+        "audit_id": res.audit_id,
+    }
+
+
+@app.post("/control/cancel", dependencies=[Depends(verify_token)])
+async def control_cancel(
+    req: Optional[ControlCancelRequest] = None,
+    x_native_host_token: Optional[str] = Header(default=None),
+):
+    """
+    Cancels only the caller session's active operation(s) (or a specific op_id
+    within that session) and revokes only that session's pending token.
+    """
+    from core.control import get_computer_controller
+    from core.permissions import permission_manager
+
+    sid = _resolve_trusted_session(req.session_id if req else None, x_native_host_token)
+    op_id = req.op_id if req else None
+
+    ctrl = get_computer_controller()
+    terminated = ctrl.cancel_operation(op_id=op_id, session_id=sid)
+    with _control_state_lock:
+        entry = _control_states.get(sid) or _default_control_state()
+        token = entry.get("confirmation_token")
+        act = entry.get("action")
+        if token:
+            _pending_control_actions.pop(token, None)
+    if token:
+        permission_manager.revoke_confirmation(token)
+    state_snap = _set_control_state("cancelled", act, "Computer control cancelled.", session_id=sid)
+    return {"ok": True, "state": state_snap["state"], "message": state_snap["message"], "terminated": terminated}
+
+
+# --- Personal Memory API (Phase 7) ---
+
+class MemoryCreateRequest(BaseModel):
+    content: str
+    category: str = "note"
+    tags: List[str] = []
+    provenance: str = "user_explicit"
+    session_id: Optional[str] = None
+
+
+class MemoryUpdateRequest(BaseModel):
+    content: Optional[str] = None
+    category: Optional[str] = None
+    tags: Optional[List[str]] = None
+    session_id: Optional[str] = None
+
+
+class MemoryToggleRequest(BaseModel):
+    enabled: bool
+
+
+class MemoryClearRequest(BaseModel):
+    confirmation_token: Optional[str] = None
+    session_id: Optional[str] = None
+
+
+def _get_memory_or_503():
+    from core.memory import MemoryKeyError, get_personal_memory_store
+
+    try:
+        return get_personal_memory_store()
+    except MemoryKeyError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+
+@app.get("/memory/status", dependencies=[Depends(verify_token)])
+async def memory_status(session_id: Optional[str] = Query(default=None)):
+    """Returns personal memory status (never exposes key material or content)."""
+    store = _get_memory_or_503()
+    return store.status(session_id=session_id)
+
+
+@app.post("/memory/toggle", dependencies=[Depends(verify_token)])
+async def memory_toggle(req: MemoryToggleRequest):
+    store = _get_memory_or_503()
+    enabled = store.set_enabled(req.enabled)
+    return {"ok": True, "enabled": enabled}
+
+
+@app.get("/memory", dependencies=[Depends(verify_token)])
+async def memory_list_or_search(
+    q: Optional[str] = Query(default=None),
+    session_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    store = _get_memory_or_503()
+    if q and q.strip():
+        matches = store.search(q.strip(), session_id=session_id, limit=limit)
+        return {"memories": [m.to_dict() for m in matches], "query": q.strip(), "corrupted": 0}
+    entries, corrupted = store.list(session_id=session_id, limit=limit)
+    return {"memories": [e.to_dict() for e in entries], "corrupted": corrupted}
+
+
+@app.post("/memory", dependencies=[Depends(verify_token)])
+async def memory_create(req: MemoryCreateRequest):
+    from core.memory import MemoryDisabledError, MemoryEncryptionError, MemoryValidationError
+
+    store = _get_memory_or_503()
+    try:
+        entry, created = store.create(
+            content=req.content,
+            category=req.category,
+            provenance=req.provenance,
+            session_id=(req.session_id or "").strip(),
+            tags=req.tags,
+        )
+        return {"ok": True, "created": created, "memory": entry.to_dict()}
+    except MemoryDisabledError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except MemoryValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except MemoryEncryptionError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+@app.put("/memory/{memory_id}", dependencies=[Depends(verify_token)])
+async def memory_update(memory_id: str, req: MemoryUpdateRequest):
+    from core.memory import MemoryEncryptionError, MemoryValidationError
+
+    store = _get_memory_or_503()
+    try:
+        updated = store.update(
+            memory_id=memory_id,
+            content=req.content,
+            category=req.category,
+            tags=req.tags,
+            session_id=req.session_id,
+        )
+    except MemoryValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except MemoryEncryptionError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+    return {"ok": True, "memory": updated.to_dict()}
+
+
+@app.delete("/memory/{memory_id}", dependencies=[Depends(verify_token)])
+async def memory_delete(memory_id: str, session_id: Optional[str] = Query(default=None)):
+    store = _get_memory_or_503()
+    deleted = store.delete(memory_id, session_id=session_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+    return {"ok": True, "deleted": memory_id}
+
+
+@app.post("/memory/clear", dependencies=[Depends(verify_token)])
+async def memory_clear_all(req: MemoryClearRequest):
+    """Clears stored memories only after explicit single-use CRITICAL confirmation."""
+    from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+
+    sid = (req.session_id or "").strip()
+    perm = permission_manager.check(
+        PermissionAction(
+            tool_id="memory",
+            action="clear_all",
+            risk_level=RiskLevel.CRITICAL,
+            target=sid or "all_memories",
+            requires_confirmation=True,
+            session_id=sid,
+        ),
+        confirmation_token=req.confirmation_token,
+    )
+    if perm.decision != PermissionDecision.ALLOW:
+        return {
+            "ok": False,
+            "state": "awaiting_approval",
+            "message": perm.reason,
+            "confirmation_token": perm.confirmation_token,
+            "audit_id": perm.audit_id,
+        }
+    store = _get_memory_or_503()
+    removed = store.clear_all(session_id=sid or None)
+    return {"ok": True, "state": "completed", "removed": removed, "audit_id": perm.audit_id}
+
+
 @app.post("/voice-input", dependencies=[Depends(verify_token)])
 async def receive_voice(file: UploadFile = File(...)):
     """Slow-path audio upload with size limit and anchored storage path."""
@@ -442,6 +977,59 @@ class VoiceMuteRequest(BaseModel):
     muted: bool
 
 
+_voice_start_lock = threading.Lock()
+
+
+@app.post("/voice/start", dependencies=[Depends(verify_token)])
+async def start_voice():
+    """
+    Explicitly starts the single backend AudioPipelineWorker (opt-in only; never auto-started).
+    Uses local Vosk wake-word engine and macOS microphone via PyAudio.
+    """
+    with _voice_start_lock:
+        controller = getattr(app.state, "voice_session", None)
+        if controller is None:
+            raise HTTPException(status_code=503, detail="Voice controller not initialized.")
+        if controller.muted:
+            return {"status": "muted", "started": False, **controller.snapshot()}
+
+        existing = getattr(app.state, "audio_pipeline", None)
+        if existing is not None and existing.is_running():
+            return {"status": "already_running", "started": True, **controller.snapshot()}
+
+        from core.voice.pipeline import AudioPipelineWorker
+        from core.voice.wake_word import VoskWakeWordEngine
+        from hardware_io.stt import STTEngine
+
+        wake_engine = existing.wake_engine if existing is not None else VoskWakeWordEngine(phrase="hey max")
+        wake_status = wake_engine.status()
+        if not wake_status.available:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Wake-word engine unavailable: {wake_status.reason}",
+            )
+
+        pipeline = existing
+        if pipeline is None:
+            pipeline = AudioPipelineWorker(
+                controller=controller,
+                wake_engine=wake_engine,
+                stt_engine=STTEngine(model_size="base"),
+            )
+            app.state.audio_pipeline = pipeline
+            registry = getattr(app.state, "resource_registry", None)
+            if registry is not None:
+                registry.register("audio_pipeline", pipeline, owner="api_voice_start")
+
+        started = pipeline.start()
+        if not started:
+            raise HTTPException(
+                status_code=503,
+                detail=pipeline.last_error or "Audio pipeline could not be started.",
+            )
+        return {"status": "started", "started": True, **controller.snapshot()}
+
+
 @app.post("/voice/mute", dependencies=[Depends(verify_token)])
 async def set_voice_mute(request: VoiceMuteRequest):
     controller = getattr(app.state, "voice_session", None)
@@ -453,9 +1041,11 @@ async def set_voice_mute(request: VoiceMuteRequest):
 
 @app.post("/voice/stop", dependencies=[Depends(verify_token)])
 async def stop_voice():
-    pipeline = getattr(app.state, "audio_pipeline", None)
-    if pipeline is not None and hasattr(pipeline, "stop"):
-        pipeline.stop()
+    with _voice_start_lock:
+        pipeline = getattr(app.state, "audio_pipeline", None)
+        if pipeline is not None and hasattr(pipeline, "stop"):
+            pipeline.stop()
+            app.state.audio_pipeline = None
     controller = getattr(app.state, "voice_session", None)
     if controller is None:
         raise HTTPException(status_code=503, detail="Voice controller not initialized.")

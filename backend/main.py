@@ -432,6 +432,7 @@ def initialize_swarm():
         from core.voice.session import VoiceSessionController
         voice_session = VoiceSessionController(bus)
         app.state.voice_session = voice_session
+        app.state.resource_registry = lifecycle.registry
         lifecycle.registry.register("voice_session", voice_session, owner="swarm")
         orchestrator.start()
 
