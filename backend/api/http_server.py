@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core.agent_bus import bus_instance as bus
 from core.config import ConfigError, LOGS_DIR, MEMORY_DIR, load_settings
@@ -855,6 +855,89 @@ async def memory_clear_all(req: MemoryClearRequest):
     return {"ok": True, "state": "completed", "removed": removed, "audit_id": perm.audit_id}
 
 
+# --- Autonomous Task Execution API (Phase 8) ---
+
+class TaskCreateRequest(BaseModel):
+    request: str
+    steps: Optional[List[Dict[str, Any]]] = None
+    session_id: Optional[str] = None
+    auto_run: bool = True
+
+
+class TaskApproveRequest(BaseModel):
+    confirmation_token: str
+    session_id: Optional[str] = None
+
+
+class TaskCancelRequest(BaseModel):
+    session_id: Optional[str] = None
+
+
+@app.get("/tasks/tools", dependencies=[Depends(verify_token)])
+async def tasks_list_tools():
+    from core.tasks import get_task_engine
+
+    return {"tools": get_task_engine().registry.list_tools()}
+
+
+@app.get("/tasks", dependencies=[Depends(verify_token)])
+async def tasks_list(session_id: Optional[str] = Query(default=None), limit: int = Query(default=20, ge=1, le=100)):
+    from core.tasks import get_task_engine
+
+    sid = session_id.strip() if session_id else None
+    return {"tasks": get_task_engine().list_tasks(session_id=sid, limit=limit)}
+
+
+@app.post("/tasks", dependencies=[Depends(verify_token)])
+async def tasks_create(req: TaskCreateRequest):
+    from core.tasks import get_task_engine
+
+    engine = get_task_engine()
+    sid = (req.session_id or "").strip()
+    try:
+        rec = engine.plan_request(req.request, session_id=sid, explicit_steps=req.steps)
+        if req.auto_run and rec.status.value == "pending":
+            rec = engine.run_task(rec.task_id, session_id=sid)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    return {"ok": True, "task": rec.to_dict(include_tokens=True)}
+
+
+@app.get("/tasks/{task_id}", dependencies=[Depends(verify_token)])
+async def tasks_get(task_id: str, session_id: Optional[str] = Query(default=None)):
+    from core.tasks import get_task_engine
+
+    sid = session_id.strip() if session_id else None
+    rec = get_task_engine().get_task(task_id, session_id=sid)
+    if rec is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    return {"task": rec.to_dict(include_tokens=False)}
+
+
+@app.post("/tasks/{task_id}/approve", dependencies=[Depends(verify_token)])
+async def tasks_approve(task_id: str, req: TaskApproveRequest):
+    from core.tasks import get_task_engine
+
+    sid = (req.session_id or "").strip()
+    try:
+        rec = get_task_engine().approve_step(task_id, req.confirmation_token, session_id=sid)
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    return {"ok": True, "task": rec.to_dict(include_tokens=True)}
+
+
+@app.post("/tasks/{task_id}/cancel", dependencies=[Depends(verify_token)])
+async def tasks_cancel(task_id: str, req: Optional[TaskCancelRequest] = None):
+    from core.tasks import get_task_engine
+
+    sid = req.session_id.strip() if (req and req.session_id) else None
+    rec = get_task_engine().cancel_task(task_id, session_id=sid)
+    if rec is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    return {"ok": True, "task": rec.to_dict(include_tokens=False)}
+
+
 @app.post("/voice-input", dependencies=[Depends(verify_token)])
 async def receive_voice(file: UploadFile = File(...)):
     """Slow-path audio upload with size limit and anchored storage path."""
@@ -962,6 +1045,254 @@ async def get_system_status():
 async def get_system_stats():
     """Authenticated system vitals."""
     return latest_telemetry
+
+
+class SystemPreferencesRequest(BaseModel):
+    hardware_monitoring_enabled: Optional[bool] = None
+    app_awareness_enabled: Optional[bool] = None
+    window_titles_enabled: Optional[bool] = None
+    background_monitoring_enabled: Optional[bool] = None
+    sample_interval_s: Optional[float] = Field(default=None, ge=5.0, le=300.0)
+    cpu_high_threshold_percent: Optional[float] = Field(default=None, ge=20.0, le=100.0)
+    memory_high_threshold_percent: Optional[float] = Field(default=None, ge=20.0, le=100.0)
+    storage_low_threshold_percent: Optional[float] = Field(default=None, ge=1.0, le=50.0)
+    battery_low_threshold_percent: Optional[float] = Field(default=None, ge=5.0, le=50.0)
+
+
+class NotificationPreferencesRequest(BaseModel):
+    enabled: Optional[bool] = None
+    cooldown_s: Optional[float] = Field(default=None, ge=0.0, le=86400.0)
+    quiet_hours_enabled: Optional[bool] = None
+    quiet_start_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    quiet_end_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    categories: Optional[Dict[str, bool]] = None
+
+
+@app.get("/system/status", dependencies=[Depends(verify_token)])
+async def get_system_intel_status():
+    from core.system_intel import get_system_intelligence
+    return get_system_intelligence().status()
+
+
+@app.get("/system/overview", dependencies=[Depends(verify_token)])
+async def get_system_overview(force: bool = Query(default=False)):
+    from core.system_intel import get_system_intelligence
+    return get_system_intelligence().get_overview(force=force)
+
+
+@app.get("/system/hardware", dependencies=[Depends(verify_token)])
+async def get_system_hardware(force: bool = Query(default=False)):
+    from core.system_intel import get_system_intelligence
+    svc = get_system_intelligence()
+    if not svc.get_preferences().get("hardware_monitoring_enabled", True):
+        return {"available": False, "reason": "Hardware monitoring is disabled by privacy settings."}
+    return svc.hardware.snapshot(force=force)
+
+
+@app.get("/system/apps", dependencies=[Depends(verify_token)])
+async def get_system_apps():
+    from core.system_intel import get_system_intelligence
+    svc = get_system_intelligence()
+    prefs = svc.get_preferences()
+    if not prefs.get("app_awareness_enabled", True):
+        return {"available": False, "running": [], "running_count": 0, "reason": "Application awareness is disabled by privacy settings."}
+    return svc.apps.snapshot(window_titles_enabled=bool(prefs.get("window_titles_enabled", False))).to_dict()
+
+
+@app.get("/system/active-app", dependencies=[Depends(verify_token)])
+async def get_system_active_app():
+    from core.system_intel import get_system_intelligence
+    svc = get_system_intelligence()
+    prefs = svc.get_preferences()
+    if not prefs.get("app_awareness_enabled", True):
+        return {"available": False, "frontmost": None, "reason": "Application awareness is disabled by privacy settings."}
+    snap = svc.apps.snapshot(window_titles_enabled=bool(prefs.get("window_titles_enabled", False)))
+    return {
+        "available": snap.available,
+        "timestamp": snap.timestamp,
+        "frontmost": snap.frontmost.to_dict() if snap.frontmost else None,
+        "window_titles_enabled": snap.window_titles_enabled,
+        "window_titles_permitted": snap.window_titles_permitted,
+        "permission_note": snap.permission_note,
+        "error": snap.error,
+    }
+
+
+@app.get("/system/events", dependencies=[Depends(verify_token)])
+async def get_system_events(limit: int = Query(default=50, ge=1, le=100)):
+    from core.system_intel import get_system_intelligence
+    return {"events": get_system_intelligence().events.recent_events(limit=limit)}
+
+
+@app.get("/system/notifications", dependencies=[Depends(verify_token)])
+async def get_system_notifications(limit: int = Query(default=50, ge=1, le=100)):
+    from core.system_intel import get_system_intelligence
+    return {"notifications": get_system_intelligence().notifications.history(limit=limit)}
+
+
+@app.get("/system/notifications/preferences", dependencies=[Depends(verify_token)])
+async def get_notification_preferences():
+    from core.system_intel import get_system_intelligence
+    return get_system_intelligence().notifications.get_preferences()
+
+
+@app.put("/system/notifications/preferences", dependencies=[Depends(verify_token)])
+async def update_notification_preferences(req: NotificationPreferencesRequest):
+    from core.system_intel import get_system_intelligence
+    updates = req.model_dump(exclude_none=True)
+    return get_system_intelligence().notifications.update_preferences(updates)
+
+
+@app.put("/system/preferences", dependencies=[Depends(verify_token)])
+async def update_system_preferences(req: SystemPreferencesRequest):
+    from core.system_intel import get_system_intelligence
+    updates = req.model_dump(exclude_none=True)
+    return get_system_intelligence().update_preferences(updates)
+
+
+@app.post("/system/monitoring/start", dependencies=[Depends(verify_token)])
+async def start_system_monitoring():
+    from core.system_intel import get_system_intelligence
+    svc = get_system_intelligence()
+    svc.start()
+    return svc.status()
+
+
+@app.post("/system/monitoring/stop", dependencies=[Depends(verify_token)])
+async def stop_system_monitoring():
+    from core.system_intel import get_system_intelligence
+    svc = get_system_intelligence()
+    stopped = svc.stop()
+    return {"stopped": stopped, **svc.status()}
+
+
+class ProactivePreferencesRequest(BaseModel):
+    enabled: Optional[bool] = None
+    notifications_enabled: Optional[bool] = None
+    auto_execute: Optional[bool] = None
+    quiet_hours_enabled: Optional[bool] = None
+    quiet_start_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    quiet_end_hour: Optional[int] = Field(default=None, ge=0, le=23)
+    max_suggestions_per_window: Optional[int] = Field(default=None, ge=1, le=50)
+    window_s: Optional[float] = Field(default=None, ge=60.0, le=86400.0)
+    cooldown_s: Optional[float] = Field(default=None, ge=0.0, le=86400.0)
+    min_confidence: Optional[float] = Field(default=None, ge=0.1, le=1.0)
+    context_max_age_s: Optional[float] = Field(default=None, ge=10.0, le=3600.0)
+    sample_interval_s: Optional[float] = Field(default=None, ge=10.0, le=600.0)
+    categories: Optional[Dict[str, bool]] = None
+
+
+class SnoozeInsightRequest(BaseModel):
+    duration_s: float = Field(default=1800.0, ge=60.0, le=86400.0)
+
+
+@app.get("/proactive/status", dependencies=[Depends(verify_token)])
+async def get_proactive_status():
+    from core.proactive import get_proactive_engine
+    return get_proactive_engine().status()
+
+
+@app.get("/proactive/insights", dependencies=[Depends(verify_token)])
+async def list_proactive_insights(limit: int = Query(default=50, ge=1, le=100), include_expired: bool = Query(default=False)):
+    from core.proactive import get_proactive_engine
+    return {"insights": get_proactive_engine().list_insights(limit=limit, include_expired=include_expired)}
+
+
+@app.get("/proactive/insights/{insight_id}", dependencies=[Depends(verify_token)])
+async def get_proactive_insight(insight_id: str):
+    from core.proactive import get_proactive_engine
+    ins = get_proactive_engine().get_insight(insight_id)
+    if ins is None:
+        raise HTTPException(status_code=404, detail="Insight not found.")
+    return ins
+
+
+@app.post("/proactive/insights/{insight_id}/dismiss", dependencies=[Depends(verify_token)])
+async def dismiss_proactive_insight(insight_id: str):
+    from core.proactive import get_proactive_engine
+    ins = get_proactive_engine().dismiss(insight_id)
+    if ins is None:
+        raise HTTPException(status_code=404, detail="Insight not found.")
+    return ins
+
+
+@app.post("/proactive/insights/{insight_id}/snooze", dependencies=[Depends(verify_token)])
+async def snooze_proactive_insight(insight_id: str, req: SnoozeInsightRequest):
+    from core.proactive import get_proactive_engine
+    ins = get_proactive_engine().snooze(insight_id, duration_s=req.duration_s)
+    if ins is None:
+        raise HTTPException(status_code=404, detail="Insight not found.")
+    return ins
+
+
+@app.post("/proactive/insights/{insight_id}/useful", dependencies=[Depends(verify_token)])
+async def mark_proactive_insight_useful(insight_id: str):
+    from core.proactive import get_proactive_engine
+    ins = get_proactive_engine().mark_useful(insight_id)
+    if ins is None:
+        raise HTTPException(status_code=404, detail="Insight not found.")
+    return ins
+
+
+@app.get("/proactive/insights/{insight_id}/preview-task", dependencies=[Depends(verify_token)])
+async def preview_proactive_task(insight_id: str):
+    from core.proactive import get_proactive_engine
+    res = get_proactive_engine().preview_task_plan(insight_id)
+    if not res.get("ok") and res.get("error") == "not_found":
+        raise HTTPException(status_code=404, detail=res.get("message", "Insight not found."))
+    return res
+
+
+@app.post("/proactive/insights/{insight_id}/approve-task", dependencies=[Depends(verify_token)])
+async def approve_proactive_task(insight_id: str):
+    from core.proactive import get_proactive_engine
+    res = get_proactive_engine().approve_proposed_task(insight_id)
+    if not res.get("ok"):
+        err = res.get("error")
+        if err == "not_found":
+            raise HTTPException(status_code=404, detail=res.get("message", "Insight not found."))
+        if err == "duplicate_task":
+            raise HTTPException(status_code=409, detail=res.get("message", "Duplicate task blocked."))
+        raise HTTPException(status_code=400, detail=res.get("message", "Task proposal cannot be approved."))
+    return res
+
+
+@app.get("/proactive/preferences", dependencies=[Depends(verify_token)])
+async def get_proactive_preferences():
+    from core.proactive import get_proactive_engine
+    return get_proactive_engine().get_preferences()
+
+
+@app.put("/proactive/preferences", dependencies=[Depends(verify_token)])
+async def update_proactive_preferences(req: ProactivePreferencesRequest):
+    from core.proactive import get_proactive_engine
+    return get_proactive_engine().update_preferences(req.model_dump(exclude_none=True))
+
+
+@app.post("/proactive/evaluate", dependencies=[Depends(verify_token)])
+async def evaluate_proactive_insights():
+    from core.proactive import get_proactive_engine
+    eng = get_proactive_engine()
+    if not eng.get_preferences().get("enabled", False):
+        return {"enabled": False, "emitted": [], "reason": "Proactive intelligence is disabled."}
+    emitted = eng.evaluate_once()
+    return {"enabled": True, "emitted": [i.to_dict() for i in emitted]}
+
+
+@app.post("/proactive/start", dependencies=[Depends(verify_token)])
+async def start_proactive_worker():
+    from core.proactive import get_proactive_engine
+    eng = get_proactive_engine()
+    started = eng.start()
+    return {"started": started, **eng.status()}
+
+
+@app.post("/proactive/stop", dependencies=[Depends(verify_token)])
+async def stop_proactive_worker():
+    from core.proactive import get_proactive_engine
+    eng = get_proactive_engine()
+    stopped = eng.stop()
+    return {"stopped": stopped, **eng.status()}
 
 
 @app.get("/voice/status", dependencies=[Depends(verify_token)])

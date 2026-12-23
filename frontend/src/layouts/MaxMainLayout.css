@@ -1,9 +1,11 @@
 .max-ui {
   display: grid;
   grid-template-rows: 64px 1fr;
-  grid-template-columns: 380px 1fr 380px;
+  grid-template-columns: 340px minmax(0, 1fr) 360px;
+  min-height: 100vh;
   height: 100vh;
   background: #0b0e11;
+  color: #e8eaed;
   overflow: hidden;
   gap: 16px;
   padding: 16px;
@@ -14,6 +16,11 @@
 .top-bar {
   grid-column: 1 / 4;
   grid-row: 1;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 /* Columns */
@@ -26,7 +33,9 @@
   background: rgba(255, 255, 255, 0.02);
   border-radius: 16px;
   padding: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .center-panel {
@@ -37,7 +46,9 @@
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  /* Glowing Orb background or container */
+  overflow-y: auto;
+  min-height: 0;
+  padding: 8px;
 }
 
 .right-panel {
@@ -49,8 +60,9 @@
   background: rgba(255, 255, 255, 0.02);
   border-radius: 16px;
   padding: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.06);
   overflow: hidden;
+  min-height: 0;
 }
 
 /* Center controls */
@@ -59,4 +71,55 @@
   align-items: center;
   justify-content: center;
   gap: 16px;
+}
+
+/* Accessible focus indicators */
+.max-ui button:focus-visible,
+.max-ui input:focus-visible {
+  outline: 2px solid #d4af37;
+  outline-offset: 2px;
+}
+
+/* Responsive desktop & narrow layouts */
+@media (max-width: 1200px) {
+  .max-ui {
+    grid-template-columns: 280px minmax(0, 1fr) 300px;
+    gap: 12px;
+    padding: 12px;
+  }
+}
+
+@media (max-width: 960px) {
+  .max-ui {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    min-height: 100vh;
+    overflow-y: auto;
+  }
+  .top-bar {
+    min-height: 56px;
+  }
+  .center-panel {
+    order: 2;
+    min-height: 420px;
+  }
+  .right-panel {
+    order: 3;
+    min-height: 320px;
+  }
+  .left-panel {
+    order: 4;
+  }
+}
+
+/* Respect user reduced-motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  .max-ui *,
+  .max-ui *::before,
+  .max-ui *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -28,10 +28,11 @@ const AssistantOrb = ({ state = 'IDLE', size = 500, audioLevel = 0 }) => {
             case 'THINKING':
                 return { speed: 4.5, focus: 0.1, color: c, trail: 0.1, jitter: 2.0 };
             case 'SPEAKING':
-            case 'EXECUTING':
+            case 'EXECUTING': {
                 // Audio reactive expansion
                 const amp = Math.min(audioLevel / 50, 0.5); // Cap expansion
                 return { speed: 1.0, focus: 0.8 + amp, color: c, trail: 0.2, jitter: 0.3 };
+            }
             case 'IDLE':
             default:
                 return { speed: 0.4, focus: 0.9, color: c, trail: 0.4, jitter: 0.05 };

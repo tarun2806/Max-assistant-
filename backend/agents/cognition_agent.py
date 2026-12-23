@@ -241,6 +241,34 @@ class CognitionAgent:
             
             # 0.1 CAPABILITY DISCOVERY (Prevent Hallucination)
             capability_context = capability_manager.get_manifest_prompt()
+
+            # 0.2 MULTI-STEP AUTONOMOUS TASK ROUTING (strictly validated; never runs on ordinary chat)
+            try:
+                from core.tasks import get_task_engine
+                task_engine = get_task_engine()
+                if task_engine.is_multi_step_task_request(prompt):
+                    task_sid = payload.get("session_id") or (payload.get("context") or {}).get("session_id") or ""
+                    rec = task_engine.plan_request(prompt, session_id=task_sid)
+                    if rec.status.value == "pending":
+                        rec = task_engine.run_task(rec.task_id, session_id=task_sid)
+                    if rec.status.value == "awaiting_approval":
+                        reply = f"Task {rec.task_id} is awaiting your explicit approval before executing a sensitive step."
+                    elif rec.status.value == "completed":
+                        reply = rec.final_summary or f"Task {rec.task_id} completed."
+                    elif rec.status.value == "needs_clarification":
+                        reply = rec.final_summary or "Please clarify the requested task."
+                    else:
+                        reply = f"Task {rec.task_id} ended with status '{rec.status.value}': {rec.error or rec.final_summary}"
+                    self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+                    self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                        "text": reply,
+                        "task_id": rec.task_id,
+                        "task_status": rec.status.value,
+                        "request_id": request_id,
+                    }, sender="cognition_agent")
+                    return
+            except Exception as task_exc:
+                logger.warning("Autonomous task routing skipped: %s", type(task_exc).__name__, request_id=request_id)
             
             # 0.5 SHORT-TERM MEMORY RETRIEVAL
             stm_context_str = ""
@@ -329,8 +357,18 @@ class CognitionAgent:
                     # Passive context (LLM knows but doesn't have to speak)
                     vision_context = f"(Passive Vision: {self.latest_vision_signal})\n"
 
+            # 0.9 SYSTEM INTELLIGENCE CONTEXT (local, read-only, timestamped; only on system queries)
+            system_intel_context = ""
+            try:
+                from core.system_intel import get_system_intelligence
+                sys_intel = get_system_intelligence()
+                if sys_intel.is_system_query(prompt):
+                    system_intel_context = sys_intel.format_context_for_query(prompt)
+            except Exception as sys_exc:
+                logger.warning("SystemIntelligence unavailable during reasoning: %s", type(sys_exc).__name__, request_id=request_id)
+
             # context check
-            full_context_str = f"{stm_context_str}\n{diag_context}\n{trace_context}\n{capability_context}\n{semantic_context}\n{vision_context}".strip()
+            full_context_str = f"{stm_context_str}\n{diag_context}\n{trace_context}\n{system_intel_context}\n{capability_context}\n{semantic_context}\n{vision_context}".strip()
 
             # Signal UI that we are thinking
             self.bus.emit("AGENT_STATUS", {"agent": "cognition", "status": "thinking", "request_id": request_id})

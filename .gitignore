@@ -40,6 +40,11 @@ temp_voice_*
 memory_data/
 backend/memory/long_term.json
 backend/memory/.vault_key
+backend/data/*.db
+backend/memory/*.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # OS / Editor
 .DS_Store

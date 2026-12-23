@@ -14,6 +14,10 @@ import useVoiceStatus from '../hooks/useVoiceStatus';
 import useVision from '../hooks/useVision';
 import useComputerControl from '../hooks/useComputerControl';
 import useMemory from '../hooks/useMemory';
+import useTasks from '../hooks/useTasks';
+import useSystemIntel from '../hooks/useSystemIntel';
+import useProactive from '../hooks/useProactive';
+import OnboardingModal from '../components/OnboardingModal';
 import { PerformanceContext } from '../state/PerformanceContext';
 import MaxMainLayout from '../layouts/MaxMainLayout';
 
@@ -35,47 +39,61 @@ if (AUTH_TOKEN) {
 
 // --- SUB-COMPONENTS ---
 
-const TopBar = memo(({ isCameraActive, toggleCamera }) => (
-    <div className="flex items-center justify-between w-full h-full px-4">
-        {/* Left Actions */}
-        <div className="flex items-center gap-6">
-             <div className="flex items-center gap-2 text-[#d4af37] font-bold tracking-widest text-sm">
-                <LayoutDashboard size={18} />
-                <span>MAX OS</span>
-             </div>
-             <div className="h-4 w-px bg-white/10 mx-2" />
-             <div className="flex items-center gap-6">
-                <button className="text-white/40 hover:text-white text-[10px] tracking-widest font-bold uppercase transition-colors">DASHBOARD</button>
-                <button className="text-white/40 hover:text-white text-[10px] tracking-widest font-bold uppercase transition-colors">CONTACTS</button>
-                <button className="text-white/40 hover:text-white text-[10px] tracking-widest font-bold uppercase transition-colors">METRICS</button>
-                <button className="text-white/40 hover:text-white text-[10px] tracking-widest font-bold uppercase transition-colors">CONNECT</button>
-                <button className="text-white/40 hover:text-white text-[10px] tracking-widest font-bold uppercase transition-colors">PHONE</button>
-             </div>
-        </div>
+const NAV_SECTIONS = ['HOME', 'TASKS', 'SYSTEM', 'PROACTIVE', 'MEMORY', 'SETTINGS'];
+const ONBOARDING_KEY = 'max_onboarding_done_v1';
 
-        {/* Right Status */}
-        <div className="flex items-center gap-6">
-            <div className="flex items-center gap-2">
-                <Wifi size={12} className="text-emerald-500" />
-                <span className="text-[9px] uppercase text-white/30 font-mono">NETWORK</span>
-            </div>
-            <div className="flex items-center gap-2">
-                <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                <span className="text-[10px] uppercase text-white/40 font-mono tracking-wider">LISTENING</span>
-            </div>
-            <div className="h-4 w-px bg-white/10" />
+const TopBar = memo(({ activeSection, onSelectSection, assistantState, voiceLabel }) => {
+    const isActiveVoice = voiceLabel === 'LISTENING' || voiceLabel === 'RECORDING';
+    const displayStatus = isActiveVoice ? voiceLabel : (assistantState || 'IDLE');
+    return (
+        <nav aria-label="MAX sections" className="flex items-center justify-between w-full h-full px-4 gap-4 min-w-max">
+            {/* Left Actions */}
             <div className="flex items-center gap-4">
-                <div className="flex items-center gap-2">
-                    <Shield size={12} className="text-[#d4af37]" />
-                    <span className="text-[9px] uppercase text-white/30 font-mono">SYSTEM READY</span>
+                <div className="flex items-center gap-2 text-[#d4af37] font-bold tracking-widest text-sm">
+                    <LayoutDashboard size={18} />
+                    <span>MAX OS</span>
                 </div>
-                <div className="flex items-center gap-2">
-                    <span className="text-[9px] uppercase text-white/30 font-mono">HISTORY</span>
+                <div className="h-4 w-px bg-white/10" />
+                <div className="flex items-center gap-3">
+                    {NAV_SECTIONS.map((sec) => {
+                        const active = activeSection === sec;
+                        return (
+                            <button
+                                key={sec}
+                                onClick={() => onSelectSection(sec)}
+                                aria-current={active ? 'page' : undefined}
+                                className={`px-2 py-1 rounded text-[10px] tracking-widest font-bold uppercase transition-colors ${
+                                    active
+                                        ? 'text-[#d4af37] bg-[#d4af37]/10 border border-[#d4af37]/30'
+                                        : 'text-white/45 hover:text-white border border-transparent'
+                                }`}
+                            >
+                                {sec}
+                            </button>
+                        );
+                    })}
                 </div>
             </div>
-        </div>
-    </div>
-));
+
+            {/* Right Status (reflects actual live state, never hardcoded) */}
+            <div className="flex items-center gap-4">
+                <div className="flex items-center gap-1.5">
+                    <Wifi size={12} className="text-emerald-500" />
+                    <span className="text-[9px] uppercase text-white/35 font-mono">LOCAL</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                    <div className={`w-1.5 h-1.5 rounded-full ${isActiveVoice ? 'bg-emerald-500' : 'bg-white/30'}`} />
+                    <span className="text-[10px] uppercase text-white/50 font-mono tracking-wider">{displayStatus}</span>
+                </div>
+                <div className="h-4 w-px bg-white/10" />
+                <div className="flex items-center gap-1.5">
+                    <Shield size={12} className="text-[#d4af37]" />
+                    <span className="text-[9px] uppercase text-white/40 font-mono">{assistantState === 'ERROR' ? 'CHECK STATUS' : 'GUARDED'}</span>
+                </div>
+            </div>
+        </nav>
+    );
+});
 
 const PanelHeader = ({ icon: Icon, title, rightText }) => (
     <div className="flex items-center justify-between mb-4 pb-2 border-b border-white/5">
@@ -142,31 +160,32 @@ const SystemMetrics = memo(() => {
     );
 });
 
-const TopProcesses = memo(() => (
-    <div className="flex flex-col flex-1">
-        <PanelHeader icon={Layers} title="TOP PROCESSES" />
-        <div className="flex-1 overflow-hidden">
-            <div className="flex flex-col gap-px bg-white/5 rounded-lg overflow-hidden border border-white/5">
-                {[
-                    { name: "MAX_CORE_KERNEL", cpu: "12.4%", status: "RUNNING" },
-                    { name: "VISION_ENGINE_V2", cpu: "08.1%", status: "STANDBY" },
-                    { name: "NEURAL_LINK_SVC", cpu: "04.2%", status: "ACTIVE" },
-                    { name: "AUDIO_PROCESSOR", cpu: "02.1%", status: "IDLE" },
-                ].map((p, i) => (
-                    <div key={i} className="flex items-center justify-between p-3 bg-black/20 hover:bg-white/5 transition-colors">
-                        <span className="text-[10px] font-mono text-white/60 tracking-wider truncate max-w-[120px]">{p.name}</span>
-                        <div className="flex items-center gap-4">
-                            <span className="text-[9px] font-mono text-white/30">{p.cpu}</span>
-                            <span className={`text-[8px] font-bold tracking-widest w-12 text-right ${p.status === 'ACTIVE' ? 'text-[#d4af37]' : p.status === 'RUNNING' ? 'text-emerald-500' : 'text-white/20'}`}>
-                                {p.status}
-                            </span>
+const TopProcesses = memo(({ apps }) => {
+    const list = Array.isArray(apps) ? apps.slice(0, 6) : [];
+    return (
+        <div className="flex flex-col flex-1">
+            <PanelHeader icon={Layers} title="RUNNING APPS" rightText={list.length > 0 ? `${apps.length}` : '—'} />
+            <div className="flex-1 overflow-y-auto">
+                <div className="flex flex-col gap-px bg-white/5 rounded-lg overflow-hidden border border-white/5">
+                    {list.length === 0 ? (
+                        <div className="p-3 bg-black/20 text-[10px] text-white/40 font-mono">
+                            Open SYSTEM to load running macOS apps.
                         </div>
-                    </div>
-                ))}
+                    ) : (
+                        list.map((app) => (
+                            <div key={app.pid || app.name} className="flex items-center justify-between p-2.5 bg-black/20 hover:bg-white/5 transition-colors gap-2">
+                                <span className="text-[10px] font-mono text-white/75 tracking-wider truncate">{app.name}</span>
+                                <span className={`text-[8px] font-bold tracking-widest shrink-0 ${app.is_active ? 'text-[#d4af37]' : 'text-white/35'}`}>
+                                    {app.is_active ? 'ACTIVE' : 'RUNNING'}
+                                </span>
+                            </div>
+                        ))
+                    )}
+                </div>
             </div>
         </div>
-    </div>
-));
+    );
+});
 
 const Transcript = memo(({ messages, scrollRef, inputText, setInputText, executeCommand }) => (
     <div className="flex flex-col h-full">
@@ -271,6 +290,58 @@ const Home = () => {
     const [editingMemoryId, setEditingMemoryId] = useState(null);
     const [editingMemoryText, setEditingMemoryText] = useState('');
     const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+    const {
+        tasks, activeTask, loading: tasksLoading, error: tasksError,
+        refreshTasks, createTask, approveTask, cancelTask,
+    } = useTasks(API_BASE_URL);
+    const [showTasks, setShowTasks] = useState(false);
+    const [taskInput, setTaskInput] = useState('');
+    const {
+        overview: sysOverview, notifPrefs, loading: sysLoading, error: sysError,
+        refreshSystem, toggleMonitoring, updateSystemPrefs, updateNotifPrefs,
+    } = useSystemIntel(API_BASE_URL);
+    const [showSystem, setShowSystem] = useState(false);
+    const {
+        status: proactiveStatus, insights: proactiveInsights, preview: proactivePreview,
+        setPreview: setProactivePreview, loading: proactiveLoading, error: proactiveError,
+        refreshProactive, updatePrefs: updateProactivePrefs, evaluateNow: evaluateProactive,
+        dismissInsight, snoozeInsight, markUseful, previewTask, approveTask: approveInsightTask,
+    } = useProactive(API_BASE_URL);
+    const [showProactive, setShowProactive] = useState(false);
+    const [activeSection, setActiveSection] = useState('HOME');
+    const [showSettings, setShowSettings] = useState(false);
+    const [showOnboarding, setShowOnboarding] = useState(() => {
+        try {
+            return !localStorage.getItem(ONBOARDING_KEY);
+        } catch {
+            return false;
+        }
+    });
+    const completeOnboarding = useCallback(() => {
+        try {
+            localStorage.setItem(ONBOARDING_KEY, '1');
+        } catch {
+            // Ignore storage errors in restricted contexts
+        }
+        setShowOnboarding(false);
+    }, []);
+    const handleSelectSection = useCallback((section) => {
+        setActiveSection(section);
+        setShowTasks(section === 'TASKS');
+        setShowSystem(section === 'SYSTEM');
+        setShowProactive(section === 'PROACTIVE');
+        setShowMemory(section === 'MEMORY');
+        setShowSettings(section === 'SETTINGS');
+        if (section === 'TASKS') refreshTasks();
+        if (section === 'SYSTEM') refreshSystem(false);
+        if (section === 'PROACTIVE') refreshProactive();
+        if (section === 'MEMORY') refreshMemory('');
+        if (section === 'SETTINGS') {
+            refreshSystem(false);
+            refreshProactive();
+            refreshMemory('');
+        }
+    }, [refreshTasks, refreshSystem, refreshProactive, refreshMemory]);
     const { updateTelemetry, updateAudioLevel, audioLevel } = useContext(PerformanceContext);
     const [messages, setMessages] = useState([]);
     const [inputText, setInputText] = useState("");
@@ -412,12 +483,19 @@ const Home = () => {
     // --- RENDER ---
     return (
         <MaxMainLayout
-            TopBar={<TopBar isCameraActive={isCameraActive} toggleCamera={toggleCamera} />}
+            TopBar={
+                <TopBar
+                    activeSection={activeSection}
+                    onSelectSection={handleSelectSection}
+                    assistantState={state.kernelStatus}
+                    voiceLabel={voiceState.state}
+                />
+            }
             LeftPanelContent={
                 <>
                     <CameraFeed videoRef={videoRef} isActive={isCameraActive} />
                     <SystemMetrics />
-                    <TopProcesses />
+                    <TopProcesses apps={sysOverview?.applications?.running} />
                 </>
             }
             CenterPanelContent={
@@ -558,7 +636,294 @@ const Home = () => {
                             >
                                 {memoryStatus.enabled ? 'ON' : 'OFF'}
                             </button>
+                            <button
+                                onClick={() => {
+                                    const next = !showTasks;
+                                    setShowTasks(next);
+                                    if (next) refreshTasks();
+                                }}
+                                aria-label="Toggle autonomous tasks panel"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                TASKS ({tasks.length})
+                            </button>
+                            <button
+                                onClick={() => {
+                                    const next = !showSystem;
+                                    setShowSystem(next);
+                                    if (next) refreshSystem(false);
+                                }}
+                                aria-label="Toggle system intelligence panel"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                SYSTEM
+                            </button>
+                            <button
+                                onClick={() => {
+                                    const next = !showProactive;
+                                    setShowProactive(next);
+                                    if (next) refreshProactive();
+                                }}
+                                aria-label="Toggle proactive intelligence panel"
+                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                            >
+                                PROACTIVE
+                            </button>
                         </div>
+                        {showProactive && (
+                            <div className="w-80 max-w-[92vw] p-2.5 rounded border border-white/10 bg-black/70 text-[10px] text-white/80 flex flex-col gap-2">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="font-semibold tracking-wider text-[#d4af37]">PROACTIVE</span>
+                                    <div className="flex items-center gap-1">
+                                        <button
+                                            onClick={() => updateProactivePrefs({ enabled: !proactiveStatus?.enabled })}
+                                            className={`px-1.5 py-0.5 rounded border ${
+                                                proactiveStatus?.enabled
+                                                    ? 'border-emerald-500/40 text-emerald-400'
+                                                    : 'border-white/15 text-white/60'
+                                            }`}
+                                        >
+                                            {proactiveStatus?.enabled ? 'ON' : 'OFF'}
+                                        </button>
+                                        <button
+                                            disabled={proactiveLoading || !proactiveStatus?.enabled}
+                                            onClick={evaluateProactive}
+                                            className="px-1.5 py-0.5 rounded border border-white/15 text-white/70 hover:text-white disabled:opacity-40"
+                                        >
+                                            CHECK
+                                        </button>
+                                    </div>
+                                </div>
+                                {proactiveError && <div className="text-amber-400">{proactiveError}</div>}
+                                {!proactiveStatus?.enabled ? (
+                                    <div className="text-white/40">Proactive suggestions are disabled by default. Enable to evaluate authorized context.</div>
+                                ) : proactiveInsights.length === 0 ? (
+                                    <div className="text-white/40">No active suggestions.</div>
+                                ) : (
+                                    <div className="max-h-40 overflow-y-auto flex flex-col gap-1.5">
+                                        {proactiveInsights.slice(0, 6).map((ins) => (
+                                            <div key={ins.insight_id} className="bg-white/5 rounded px-2 py-1.5 flex flex-col gap-1">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <span className="font-semibold truncate">{ins.title}</span>
+                                                    <span className="text-[9px] text-white/40 uppercase shrink-0">{ins.status}</span>
+                                                </div>
+                                                <div className="text-[9px] text-white/60">{ins.reason}</div>
+                                                <div className="text-[9px] text-white/40">conf {Math.round((ins.confidence || 0) * 100)}%</div>
+                                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                                    {ins.proposed_plan && !ins.linked_task_id && (
+                                                        <button
+                                                            onClick={() => previewTask(ins.insight_id)}
+                                                            className="px-1.5 py-0.5 rounded border border-[#d4af37]/40 text-[#d4af37]"
+                                                        >
+                                                            PREVIEW
+                                                        </button>
+                                                    )}
+                                                    {ins.status === 'active' && (
+                                                        <>
+                                                            <button onClick={() => markUseful(ins.insight_id)} className="px-1 py-0.5 rounded border border-white/15 text-white/60">USEFUL</button>
+                                                            <button onClick={() => snoozeInsight(ins.insight_id)} className="px-1 py-0.5 rounded border border-white/15 text-white/60">SNOOZE</button>
+                                                            <button onClick={() => dismissInsight(ins.insight_id)} className="px-1 py-0.5 rounded border border-red-500/30 text-red-400">DISMISS</button>
+                                                        </>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                                {proactivePreview && (
+                                    <div className="bg-white/10 rounded px-2 py-1.5 flex flex-col gap-1 border border-[#d4af37]/30">
+                                        <div className="flex justify-between">
+                                            <span className="font-semibold text-[#d4af37]">PLAN PREVIEW</span>
+                                            <button onClick={() => setProactivePreview(null)} className="text-white/50">X</button>
+                                        </div>
+                                        {proactivePreview.steps?.map((st) => (
+                                            <div key={st.step_id} className="text-[9px] text-white/70">
+                                                {st.tool_id} ({st.risk_level}){st.requires_approval ? ' • approval req' : ''}
+                                            </div>
+                                        ))}
+                                        <button
+                                            disabled={!proactivePreview.ok}
+                                            onClick={async () => {
+                                                await approveInsightTask(proactivePreview.insight_id);
+                                                refreshTasks();
+                                            }}
+                                            className="mt-0.5 px-2 py-0.5 rounded border border-emerald-500/40 text-emerald-400 disabled:opacity-40"
+                                        >
+                                            APPROVE TASK
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                        {showSystem && (
+                            <div className="w-80 max-w-[92vw] p-2.5 rounded border border-white/10 bg-black/70 text-[10px] text-white/80 flex flex-col gap-2">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="font-semibold tracking-wider text-[#d4af37]">SYSTEM INTELLIGENCE</span>
+                                    <div className="flex items-center gap-1">
+                                        <button
+                                            disabled={sysLoading}
+                                            onClick={() => refreshSystem(true)}
+                                            className="px-1.5 py-0.5 rounded border border-white/15 hover:text-white disabled:opacity-40"
+                                        >
+                                            {sysLoading ? '...' : 'REFRESH'}
+                                        </button>
+                                        <button
+                                            onClick={toggleMonitoring}
+                                            className={`px-1.5 py-0.5 rounded border ${
+                                                sysOverview?.monitoring_active
+                                                    ? 'border-emerald-500/40 text-emerald-400'
+                                                    : 'border-white/15 text-white/60'
+                                            }`}
+                                        >
+                                            {sysOverview?.monitoring_active ? 'LIVE' : 'START'}
+                                        </button>
+                                    </div>
+                                </div>
+                                {sysError && <div className="text-amber-400">{sysError}</div>}
+                                {sysOverview ? (
+                                    <>
+                                        <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                                            <div className="bg-white/5 rounded px-2 py-1">
+                                                <div className="text-white/40">CPU</div>
+                                                <div>{sysOverview.hardware?.cpu?.available ? `${sysOverview.hardware.cpu.percent}%` : 'Unavailable'}</div>
+                                            </div>
+                                            <div className="bg-white/5 rounded px-2 py-1">
+                                                <div className="text-white/40">MEMORY</div>
+                                                <div>
+                                                    {sysOverview.hardware?.memory?.available
+                                                        ? `${(sysOverview.hardware.memory.available_bytes / 1073741824).toFixed(1)} GB free`
+                                                        : 'Unavailable'}
+                                                </div>
+                                            </div>
+                                            <div className="bg-white/5 rounded px-2 py-1">
+                                                <div className="text-white/40">STORAGE</div>
+                                                <div>
+                                                    {sysOverview.hardware?.storage?.available
+                                                        ? `${sysOverview.hardware.storage.free_percent}% free`
+                                                        : 'Unavailable'}
+                                                </div>
+                                            </div>
+                                            <div className="bg-white/5 rounded px-2 py-1">
+                                                <div className="text-white/40">BATTERY</div>
+                                                <div>
+                                                    {sysOverview.hardware?.battery?.available
+                                                        ? `${sysOverview.hardware.battery.percent}%${sysOverview.hardware.battery.charging ? ' ⚡' : ''}`
+                                                        : 'No battery'}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div className="bg-white/5 rounded px-2 py-1 flex flex-col gap-0.5">
+                                            <div className="flex justify-between">
+                                                <span className="text-white/40">ACTIVE APP</span>
+                                                <span className="truncate max-w-[160px]">
+                                                    {sysOverview.applications?.available
+                                                        ? (sysOverview.applications.frontmost?.name || 'None')
+                                                        : (sysOverview.applications?.error || 'Disabled')}
+                                                </span>
+                                            </div>
+                                            <div className="flex justify-between text-white/50">
+                                                <span>RUNNING</span>
+                                                <span>{sysOverview.applications?.running_count ?? 0}</span>
+                                            </div>
+                                            {sysOverview.applications?.window_titles_enabled && sysOverview.applications?.window_titles_permitted === false && (
+                                                <div className="text-amber-300/80 text-[9px]">
+                                                    {sysOverview.applications.permission_note || 'Screen Recording permission required for window titles.'}
+                                                </div>
+                                            )}
+                                        </div>
+                                        <div className="flex items-center justify-between gap-1 text-[9px]">
+                                            <button
+                                                onClick={() => updateSystemPrefs({ window_titles_enabled: !sysOverview.preferences?.window_titles_enabled })}
+                                                className="px-1.5 py-0.5 rounded border border-white/15 text-white/70 hover:text-white"
+                                            >
+                                                TITLES: {sysOverview.preferences?.window_titles_enabled ? 'ON' : 'OFF'}
+                                            </button>
+                                            <button
+                                                onClick={() => updateNotifPrefs({ enabled: !notifPrefs?.enabled })}
+                                                className="px-1.5 py-0.5 rounded border border-white/15 text-white/70 hover:text-white"
+                                            >
+                                                ALERTS: {notifPrefs?.enabled ? 'ON' : 'OFF'}
+                                            </button>
+                                        </div>
+                                        {Array.isArray(sysOverview.recent_events) && sysOverview.recent_events.length > 0 && (
+                                            <div className="max-h-20 overflow-y-auto bg-white/5 rounded px-2 py-1 flex flex-col gap-0.5">
+                                                {sysOverview.recent_events.slice(0, 4).map((ev) => (
+                                                    <div key={ev.event_id} className="flex justify-between gap-2 text-[9px] text-white/60">
+                                                        <span className="truncate">{ev.summary}</span>
+                                                        <span className="uppercase shrink-0 text-white/40">{ev.severity}</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </>
+                                ) : (
+                                    <div className="text-white/40">No system snapshot loaded yet.</div>
+                                )}
+                            </div>
+                        )}
+                        {showTasks && (
+                            <div className="w-80 p-2 rounded border border-white/10 bg-black/60 text-[10px] text-white/80 flex flex-col gap-1.5">
+                                <div className="flex items-center gap-1">
+                                    <input
+                                        value={taskInput}
+                                        onChange={(e) => setTaskInput(e.target.value)}
+                                        placeholder="Run task (e.g. open Notes)"
+                                        className="flex-1 bg-white/5 border border-white/10 rounded px-2 py-0.5 text-[10px] text-white outline-none"
+                                    />
+                                    <button
+                                        disabled={tasksLoading}
+                                        onClick={async () => {
+                                            const created = await createTask(taskInput);
+                                            if (created) setTaskInput('');
+                                        }}
+                                        className="px-2 py-0.5 rounded border border-white/15 hover:text-white disabled:opacity-40"
+                                    >
+                                        RUN
+                                    </button>
+                                </div>
+                                {tasksError && <div className="text-amber-400">{tasksError}</div>}
+                                {activeTask && (
+                                    <div className="bg-white/5 rounded px-2 py-1 flex flex-col gap-1">
+                                        <div className="flex items-center justify-between">
+                                            <span className="truncate font-semibold">{activeTask.goal}</span>
+                                            <span className="text-white/50 uppercase">{activeTask.status.replace('_', ' ')}</span>
+                                        </div>
+                                        {activeTask.steps?.map((s) => (
+                                            <div key={s.step_id} className="flex flex-col text-white/60">
+                                                <div className="flex items-center justify-between">
+                                                    <span className="truncate">{s.tool_id}</span>
+                                                    <span className="uppercase">{s.status}</span>
+                                                </div>
+                                                {s.status === 'awaiting_approval' && s.params && (
+                                                    <span className="text-[9px] text-amber-300/80 break-all">
+                                                        {JSON.stringify(s.params)}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        ))}
+                                        <div className="flex items-center gap-1 pt-0.5">
+                                            {activeTask.status === 'awaiting_approval' && (
+                                                <button
+                                                    disabled={tasksLoading}
+                                                    onClick={() => approveTask(activeTask)}
+                                                    className="px-1.5 py-0.5 rounded border border-emerald-500/40 text-emerald-400"
+                                                >
+                                                    APPROVE
+                                                </button>
+                                            )}
+                                            {(activeTask.status === 'awaiting_approval' || activeTask.status === 'running' || activeTask.status === 'pending') && (
+                                                <button
+                                                    onClick={() => cancelTask(activeTask.task_id)}
+                                                    className="px-1.5 py-0.5 rounded border border-red-500/40 text-red-400"
+                                                >
+                                                    CANCEL
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
                         {showMemory && (
                             <div className="w-72 p-2 rounded border border-white/10 bg-black/60 text-[10px] text-white/80 flex flex-col gap-1.5">
                                 <div className="flex items-center gap-1">
@@ -680,6 +1045,68 @@ const Home = () => {
                                 </div>
                             </div>
                         )}
+                        {showSettings && (
+                            <div className="w-80 max-w-[92vw] p-3 rounded-lg border border-white/10 bg-black/75 text-[10px] text-white/80 flex flex-col gap-2">
+                                <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                                    <span className="font-semibold tracking-wider text-[#d4af37]">SETTINGS &amp; PRIVACY</span>
+                                    <button
+                                        onClick={() => setShowOnboarding(true)}
+                                        className="px-1.5 py-0.5 rounded border border-white/15 text-white/60 hover:text-white"
+                                    >
+                                        INTRO
+                                    </button>
+                                </div>
+                                <div className="flex items-center justify-between">
+                                    <span>Personal Memory</span>
+                                    <button
+                                        onClick={toggleMemory}
+                                        className="px-2 py-0.5 rounded border border-white/15 text-white/80 hover:text-white"
+                                    >
+                                        {memoryStatus.enabled ? 'ON' : 'OFF'}
+                                    </button>
+                                </div>
+                                <div className="flex items-center justify-between">
+                                    <span>Proactive Suggestions</span>
+                                    <button
+                                        onClick={() => updateProactivePrefs({ enabled: !proactiveStatus?.enabled })}
+                                        className="px-2 py-0.5 rounded border border-white/15 text-white/80 hover:text-white"
+                                    >
+                                        {proactiveStatus?.enabled ? 'ON' : 'OFF'}
+                                    </button>
+                                </div>
+                                <div className="flex items-center justify-between">
+                                    <span>System Monitoring</span>
+                                    <button
+                                        onClick={toggleMonitoring}
+                                        className="px-2 py-0.5 rounded border border-white/15 text-white/80 hover:text-white"
+                                    >
+                                        {sysOverview?.monitoring_active ? 'LIVE' : 'OFF'}
+                                    </button>
+                                </div>
+                                <div className="flex items-center justify-between">
+                                    <span>Window Titles (Opt-In)</span>
+                                    <button
+                                        onClick={() => updateSystemPrefs({ window_titles_enabled: !sysOverview?.preferences?.window_titles_enabled })}
+                                        className="px-2 py-0.5 rounded border border-white/15 text-white/80 hover:text-white"
+                                    >
+                                        {sysOverview?.preferences?.window_titles_enabled ? 'ON' : 'OFF'}
+                                    </button>
+                                </div>
+                                <div className="flex items-center justify-between">
+                                    <span>Local Notifications</span>
+                                    <button
+                                        onClick={() => updateNotifPrefs({ enabled: !notifPrefs?.enabled })}
+                                        className="px-2 py-0.5 rounded border border-white/15 text-white/80 hover:text-white"
+                                    >
+                                        {notifPrefs?.enabled ? 'ON' : 'OFF'}
+                                    </button>
+                                </div>
+                                <div className="pt-1.5 border-t border-white/10 text-[9px] text-white/45 leading-relaxed">
+                                    macOS permissions (Microphone, Camera, Screen Recording, Accessibility) must be granted manually in System Settings &rarr; Privacy &amp; Security.
+                                </div>
+                            </div>
+                        )}
+                        <OnboardingModal isOpen={showOnboarding} onComplete={completeOnboarding} />
                         <CenterControls 
                             onStart={() => window.location.reload()} 
                             onMicToggle={toggleVoice}

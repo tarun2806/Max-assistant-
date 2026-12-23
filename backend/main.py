@@ -193,6 +193,20 @@ class LifecycleController:
             target_app.state.telemetry = None
 
         try:
+            from core.system_intel import get_system_intelligence
+            get_system_intelligence().stop(timeout=2.0)
+        except Exception as exc:
+            log.error("Error stopping SystemIntelligence during shutdown: %s", exc)
+            errors.append(("system_intel", str(exc)))
+
+        try:
+            from core.proactive import get_proactive_engine
+            get_proactive_engine().stop(timeout=2.0)
+        except Exception as exc:
+            log.error("Error stopping ProactiveInsightEngine during shutdown: %s", exc)
+            errors.append(("proactive", str(exc)))
+
+        try:
             orch.bus.emit("STOP_VISION", {}, sender="kernel")
         except Exception as exc:
             log.error("Error emitting STOP_VISION during shutdown: %s", exc)
