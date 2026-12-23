@@ -1,7 +1,7 @@
 # MAX AI - Privacy-First Local AI Assistant
 
 <div align="center">
-  <h3>🧠 Zero Cloud. Zero APIs. Zero Billing. Forever Free.</h3>
+  <h3>🧠 Local-First macOS Desktop Assistant with Optional Cloud AI</h3>
 </div>
 
 **MAX** (formerly Maya) is a next-generation personal AI assistant that runs **entirely on your local machine**.

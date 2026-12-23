@@ -79,6 +79,27 @@ if [[ -n "${MAX_PYTHON_RUNTIME_DIR:-}" ]]; then
   mkdir -p "${CONTENTS}/Resources/python"
   rsync -a --exclude='__pycache__/' --exclude='*.pyc' "${MAX_PYTHON_RUNTIME_DIR}/" "${CONTENTS}/Resources/python/"
   chmod -R go-w "${CONTENTS}/Resources/python"
+
+  # Audit bundled native extensions for target arch and external non-system paths
+  python3 - "${CONTENTS}/Resources/python/lib" "${ARCH}" <<'PYEOF'
+import pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+arch = sys.argv[2]
+bad_arch, bad_ref = [], []
+for ext in list(root.rglob("*.so")) + list(root.rglob("*.dylib")):
+    a = subprocess.run(["lipo", "-archs", str(ext)], capture_output=True, text=True).stdout.strip().split()
+    if a and arch not in a:
+        bad_arch.append((str(ext), a))
+    o = subprocess.run(["otool", "-L", str(ext)], capture_output=True, text=True).stdout
+    for ln in o.splitlines()[1:]:
+        dep = ln.strip().split(" (")[0]
+        if any(dep.startswith(p) for p in ("/usr/local/", "/opt/homebrew/", "/Users/", "/Library/Frameworks/Python")):
+            bad_ref.append((str(ext), dep))
+if bad_arch or bad_ref:
+    print(f"ERROR: native audit failed: bad_arch={bad_arch[:5]} bad_ref={bad_ref[:5]}", file=sys.stderr)
+    sys.exit(6)
+print(f"Native extension audit passed for arch={arch}.")
+PYEOF
 else
   echo "NOTE: MAX_PYTHON_RUNTIME_DIR not set; building dev artifact without bundled Python runtime."
 fi

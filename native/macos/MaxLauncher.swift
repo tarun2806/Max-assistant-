@@ -116,9 +116,12 @@ func appendLog(_ message: String, to logURL: URL) {
     }
 }
 
-func generateEphemeralToken() -> String {
+func generateEphemeralToken() -> String? {
     var bytes = [UInt8](repeating: 0, count: 32)
-    _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    guard status == errSecSuccess else {
+        return nil
+    }
     return Data(bytes).base64EncodedString()
         .replacingOccurrences(of: "+", with: "-")
         .replacingOccurrences(of: "/", with: "_")
@@ -126,14 +129,17 @@ func generateEphemeralToken() -> String {
 }
 
 // Inline loopback-only static file + authenticated /api reverse proxy script.
-// Reads ephemeral token from env var (never written to disk, never exposed to JS).
+// Reads ephemeral backend token & HttpOnly UI session secret from env vars
+// (never written to disk, never exposed to JavaScript or logs).
 let localProxyScript = #"""
-import http.server, os, posixpath, sys, urllib.request, urllib.error
+import hmac, http.cookies, http.server, os, sys, urllib.request, urllib.error
 
 FRONTEND_DIR = os.path.realpath(sys.argv[1])
 UI_PORT = int(sys.argv[2])
 API_PORT = int(sys.argv[3])
 EPHEMERAL_TOKEN = os.environ.get("MAX_ACCESS_TOKEN", "")
+UI_SESSION_COOKIE = os.environ.get("MAX_UI_SESSION", "")
+MAX_BODY_BYTES = 10 * 1024 * 1024
 ALLOWED_ORIGINS = {f"http://127.0.0.1:{UI_PORT}", f"http://localhost:{UI_PORT}"}
 ALLOWED_HOSTS = {f"127.0.0.1:{UI_PORT}", f"localhost:{UI_PORT}"}
 
@@ -142,7 +148,7 @@ class MaxLocalHandler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*args, directory=FRONTEND_DIR, **kwargs)
 
     def log_message(self, fmt, *args):
-        pass  # Never log headers, tokens, or request bodies
+        pass  # Never log headers, cookies, tokens, or request bodies
 
     def _validate_loopback(self):
         host = (self.headers.get("Host") or "").strip().lower()
@@ -155,15 +161,41 @@ class MaxLocalHandler(http.server.SimpleHTTPRequestHandler):
             return False
         return True
 
+    def _validate_ui_session(self):
+        if not UI_SESSION_COOKIE:
+            self.send_error(503, "Native host session unavailable")
+            return False
+        raw_cookie = self.headers.get("Cookie") or ""
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except http.cookies.CookieError:
+            self.send_error(403, "Invalid session cookie")
+            return False
+        morsel = jar.get("MAX_UI_SESSION")
+        if morsel is None or not hmac.compare_digest(morsel.value, UI_SESSION_COOKIE):
+            self.send_error(403, "Missing or invalid native UI session")
+            return False
+        return True
+
     def _proxy_api(self, method):
         if not self._validate_loopback():
+            return
+        if not self._validate_ui_session():
             return
         if not EPHEMERAL_TOKEN:
             self.send_error(503, "Native host auth unavailable")
             return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self.send_error(400, "Invalid Content-Length")
+            return
+        if length < 0 or length > MAX_BODY_BYTES:
+            self.send_error(413, "Request body too large")
+            return
         target_path = self.path[4:] or "/"
         url = f"http://127.0.0.1:{API_PORT}{target_path}"
-        length = int(self.headers.get("Content-Length") or "0")
         body = self.rfile.read(length) if length > 0 else None
         headers = {
             "Authorization": f"Bearer {EPHEMERAL_TOKEN}",
@@ -426,7 +458,12 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
             return
         }
 
-        let ephemeralToken = generateEphemeralToken()
+        guard let ephemeralToken = generateEphemeralToken(),
+              let uiSessionCookie = generateEphemeralToken() else {
+            appendLog("state=\(LaunchState.failed.rawValue) reason=csprng_failure", to: logFile)
+            showError("STARTUP FAILED", "Secure random token generation failed. Refusing to start.")
+            return
+        }
         var cleanEnv = ProcessInfo.processInfo.environment
         cleanEnv.removeValue(forKey: "PYTHONPATH")
         cleanEnv["PYTHONNOUSERSITE"] = "1"
@@ -435,12 +472,14 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
         cleanEnv["MAX_HOST"] = "127.0.0.1"
         cleanEnv["PORT"] = String(backendPort)
         cleanEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
+        cleanEnv["MAX_UI_SESSION"] = uiSessionCookie
 
         let bProc = Process()
         bProc.executableURL = URL(fileURLWithPath: python)
         bProc.arguments = ["-B", bDir.appendingPathComponent("main.py").path]
         bProc.currentDirectoryURL = bDir
         bProc.environment = cleanEnv
+        bProc.environment?.removeValue(forKey: "MAX_UI_SESSION")
 
         let fProc = Process()
         fProc.executableURL = URL(fileURLWithPath: python)
@@ -480,8 +519,28 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
         if backendReady && frontendReady {
             appendLog("state=\(LaunchState.ready.rawValue) backend_pid=\(bProc.processIdentifier) frontend_pid=\(fProc.processIdentifier)", to: logFile)
             let uiURL = URL(string: "http://127.0.0.1:\(frontendPort)/")!
+            let cookieProps: [HTTPCookiePropertyKey: Any] = [
+                .name: "MAX_UI_SESSION",
+                .value: uiSessionCookie,
+                .domain: "127.0.0.1",
+                .path: "/",
+                .originURL: uiURL,
+                HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+                .sameSitePolicy: HTTPCookieStringPolicy.sameSiteStrict,
+            ]
             DispatchQueue.main.async { [weak self] in
-                self?.webView.load(URLRequest(url: uiURL))
+                guard let self = self else { return }
+                if let cookie = HTTPCookie(properties: cookieProps) {
+                    self.webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) { [weak self] in
+                        DispatchQueue.main.async {
+                            self?.webView.load(URLRequest(url: uiURL))
+                        }
+                    }
+                } else {
+                    appendLog("state=\(LaunchState.failed.rawValue) reason=cookie_init_failed", to: self.logFile)
+                    self.stopOwnedProcesses()
+                    self.showError("STARTUP FAILED", "Could not initialize native UI session cookie.")
+                }
             }
         } else {
             appendLog("state=\(LaunchState.failed.rawValue) backend_ready=\(backendReady) frontend_ready=\(frontendReady)", to: logFile)

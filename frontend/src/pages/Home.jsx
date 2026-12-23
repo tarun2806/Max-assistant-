@@ -370,6 +370,7 @@ const Home = () => {
     const streamRaf = useRef(null);
     const videoRef = useRef(null);
     const scrollRef = useRef(null);
+    const recognitionRef = useRef(null);
 
     const getUniqueId = useCallback(() => {
         msgIdCounter.current += 1;
@@ -472,15 +473,50 @@ const Home = () => {
     }, [isCameraActive, cameraStream]);
 
     const toggleVoice = useCallback(() => {
-        if (!isRecording) {
-            const SpeechWithPolyfill = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechWithPolyfill) return alert("Voice unsupported.");
-            const recognition = new SpeechWithPolyfill();
-            recognition.onstart = () => setIsRecording(true);
-            recognition.onresult = (e) => { executeCommand(e.results[0][0].transcript); };
-            recognition.onend = () => setIsRecording(false);
+        if (isRecording || recognitionRef.current) {
+            try { recognitionRef.current?.stop(); } catch { /* ignore */ }
+            recognitionRef.current = null;
+            setIsRecording(false);
+            return;
+        }
+        const SpeechWithPolyfill = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechWithPolyfill) return alert("Voice unsupported.");
+        const recognition = new SpeechWithPolyfill();
+        let sent = false;
+        recognition.continuous = false;
+        recognition.interimResults = false;
+        recognition.maxAlternatives = 1;
+        recognition.onstart = () => setIsRecording(true);
+        recognition.onresult = (e) => {
+            if (sent) return;
+            const chunks = [];
+            for (let i = e.resultIndex || 0; i < e.results.length; i += 1) {
+                const res = e.results[i];
+                if (res && res.isFinal && res[0]?.transcript) {
+                    chunks.push(res[0].transcript.trim());
+                }
+            }
+            const finalTranscript = chunks.join(' ').trim();
+            if (!finalTranscript) return;
+            sent = true;
+            executeCommand(finalTranscript);
+            try { recognition.stop(); } catch { /* ignore */ }
+        };
+        recognition.onerror = () => {
+            recognitionRef.current = null;
+            setIsRecording(false);
+        };
+        recognition.onend = () => {
+            recognitionRef.current = null;
+            setIsRecording(false);
+        };
+        recognitionRef.current = recognition;
+        try {
             recognition.start();
-        } else { setIsRecording(false); }
+        } catch {
+            recognitionRef.current = null;
+            setIsRecording(false);
+        }
     }, [isRecording, executeCommand]);
 
     useWebSocket(WS_URL, HEALTH_URL, WS_TICKET_URL, handleWsMessage);
