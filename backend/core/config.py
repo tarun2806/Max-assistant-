@@ -24,14 +24,20 @@ class ConfigError(ValueError):
 
 
 # Anchor all paths to repository layout, never to the caller's cwd.
+# When packaged as MAX.app, MAX_USER_DATA_DIR / MAX_LOGS_DIR redirect mutable
+# user data outside the read-only bundle (backward-compatible when unset).
 CORE_DIR = Path(__file__).resolve().parent
 BACKEND_DIR = CORE_DIR.parent
 PROJECT_ROOT = BACKEND_DIR.parent
 
-DATA_DIR = BACKEND_DIR / "data"
-LOGS_DIR = BACKEND_DIR / "logs"
-MEMORY_DIR = BACKEND_DIR / "memory"
-SECURE_DIR = BACKEND_DIR / "secure"
+_USER_DATA_OVERRIDE = os.getenv("MAX_USER_DATA_DIR", "").strip()
+_USER_LOGS_OVERRIDE = os.getenv("MAX_LOGS_DIR", "").strip()
+USER_DATA_ROOT = Path(_USER_DATA_OVERRIDE).expanduser() if _USER_DATA_OVERRIDE else BACKEND_DIR
+
+DATA_DIR = USER_DATA_ROOT / "data"
+LOGS_DIR = Path(_USER_LOGS_OVERRIDE).expanduser() if _USER_LOGS_OVERRIDE else (USER_DATA_ROOT / "logs")
+MEMORY_DIR = USER_DATA_ROOT / "memory"
+SECURE_DIR = USER_DATA_ROOT / "secure"
 MODELS_DIR = PROJECT_ROOT / "models"
 
 DEFAULT_CORS_ORIGINS: Tuple[str, ...] = (

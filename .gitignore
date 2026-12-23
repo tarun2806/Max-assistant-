@@ -23,6 +23,7 @@ __pycache__/
 node_modules/
 dist/
 dist-ssr/
+dist-release/
 *.local
 
 # Local AI models (too large for Git)
