@@ -2,12 +2,36 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ARCH="${MAX_TARGET_ARCH:-$(uname -m)}"
+RELEASE_MODE="${MAX_RELEASE_MODE:-0}"
+
+if [[ "${ARCH}" != "arm64" && "${ARCH}" != "x86_64" ]]; then
+  echo "ERROR: Invalid MAX_TARGET_ARCH='${ARCH}'. Expected 'arm64' or 'x86_64'." >&2
+  exit 1
+fi
+
+# Validate release runtime requirement BEFORE modifying any existing app bundle
+if [[ -n "${MAX_PYTHON_RUNTIME_DIR:-}" ]]; then
+  if [[ ! -x "${MAX_PYTHON_RUNTIME_DIR}/bin/python3" ]]; then
+    echo "ERROR: MAX_PYTHON_RUNTIME_DIR/bin/python3 missing or not executable." >&2
+    exit 2
+  fi
+  PY_ARCHS="$(lipo -archs "${MAX_PYTHON_RUNTIME_DIR}/bin/python3")"
+  if [[ " ${PY_ARCHS} " != *" ${ARCH} "* ]]; then
+    echo "ERROR: Bundled Python arch '${PY_ARCHS}' does not match target '${ARCH}'." >&2
+    exit 3
+  fi
+elif [[ "${RELEASE_MODE}" == "1" ]]; then
+  echo "ERROR: MAX_RELEASE_MODE=1 requires a verified relocatable MAX_PYTHON_RUNTIME_DIR for '${ARCH}'." >&2
+  exit 4
+fi
+
 OUT_DIR="${ROOT_DIR}/dist-release"
-APP_DIR="${OUT_DIR}/MAX.app"
+APP_DIR="${OUT_DIR}/MAX-${ARCH}.app"
 CONTENTS="${APP_DIR}/Contents"
 SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk"
 
-echo "=== Building MAX.app (unsigned local artifact) ==="
+echo "=== Building MAX-${ARCH}.app (release_mode=${RELEASE_MODE}) ==="
 rm -rf "${APP_DIR}"
 mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Helpers" "${CONTENTS}/Resources/backend" "${CONTENTS}/Resources/frontend"
 
@@ -38,15 +62,35 @@ rsync -a \
   --exclude='data/owner_*' \
   "${ROOT_DIR}/backend/" "${CONTENTS}/Resources/backend/"
 
-# Compile native Swift launcher & helper using verified MacOSX15.4.sdk
-swiftc -sdk "${SDK_PATH}" -O -o "${CONTENTS}/MacOS/MAX" "${ROOT_DIR}/native/macos/MaxLauncher.swift"
-swiftc -sdk "${SDK_PATH}" -O -o "${CONTENTS}/Helpers/MaxHost" "${ROOT_DIR}/native/macos/MaxHost.swift"
+# Bundle verified relocatable Python runtime when supplied via MAX_PYTHON_RUNTIME_DIR
+# Never copy the developer's system /Library/Frameworks/Python.framework.
+if [[ -n "${MAX_PYTHON_RUNTIME_DIR:-}" ]]; then
+  mkdir -p "${CONTENTS}/Resources/python"
+  rsync -a --exclude='__pycache__/' --exclude='*.pyc' "${MAX_PYTHON_RUNTIME_DIR}/" "${CONTENTS}/Resources/python/"
+  chmod -R go-w "${CONTENTS}/Resources/python"
+else
+  echo "NOTE: MAX_PYTHON_RUNTIME_DIR not set; building dev artifact without bundled Python runtime."
+fi
+
+# Compile native Swift launcher & helper targeting the exact requested architecture
+SWIFT_TARGET="${ARCH}-apple-macosx15.4"
+swiftc -sdk "${SDK_PATH}" -target "${SWIFT_TARGET}" -O -o "${CONTENTS}/MacOS/MAX" "${ROOT_DIR}/native/macos/MaxLauncher.swift"
+swiftc -sdk "${SDK_PATH}" -target "${SWIFT_TARGET}" -O -o "${CONTENTS}/Helpers/MaxHost" "${ROOT_DIR}/native/macos/MaxHost.swift"
 chmod +x "${CONTENTS}/MacOS/MAX" "${CONTENTS}/Helpers/MaxHost"
 
-echo "Built: ${APP_DIR}"
+# Verify compiled binary architectures match target
+for bin in "${CONTENTS}/MacOS/MAX" "${CONTENTS}/Helpers/MaxHost"; do
+  BIN_ARCHS="$(lipo -archs "${bin}")"
+  if [[ "${BIN_ARCHS}" != "${ARCH}" ]]; then
+    echo "ERROR: Binary ${bin} has arch '${BIN_ARCHS}', expected '${ARCH}'." >&2
+    exit 5
+  fi
+done
+
+echo "Built: ${APP_DIR} (arch=${ARCH})"
 
 if [[ "${MAX_BUILD_DMG:-0}" == "1" ]]; then
-  DMG_PATH="${OUT_DIR}/MAX-1.0.0-dev.dmg"
+  DMG_PATH="${OUT_DIR}/MAX-${ARCH}.dmg"
   rm -f "${DMG_PATH}"
   hdiutil create -volname "MAX" -srcfolder "${APP_DIR}" -ov -format UDZO "${DMG_PATH}"
   echo "Built DMG: ${DMG_PATH}"

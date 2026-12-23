@@ -20,6 +20,19 @@ if [[ ! -d "${APP_DIR}" ]]; then
   exit 1
 fi
 
+echo "=== Signing nested Mach-O libraries (.dylib / .so) ==="
+if [[ -d "${APP_DIR}/Contents/Resources/python" ]]; then
+  while IFS= read -r -d '' lib; do
+    codesign --force --options runtime --timestamp --sign "${DEVELOPER_ID_IDENTITY}" "${lib}"
+  done < <(find "${APP_DIR}/Contents/Resources/python" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+  if [[ -x "${APP_DIR}/Contents/Resources/python/bin/python3" ]]; then
+    codesign --force --options runtime --timestamp \
+      --entitlements "${ENTITLEMENTS}" \
+      --sign "${DEVELOPER_ID_IDENTITY}" \
+      "${APP_DIR}/Contents/Resources/python/bin/python3"
+  fi
+fi
+
 echo "=== Signing nested helper and launcher ==="
 codesign --force --options runtime --timestamp \
   --entitlements "${ENTITLEMENTS}" \
