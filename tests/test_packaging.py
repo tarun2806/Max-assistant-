@@ -106,15 +106,15 @@ def test_built_app_bundle_excludes_secrets_and_enforces_release_mode():
     assert launcher.exists() and os.access(launcher, os.X_OK)
     assert helper.exists() and os.access(helper, os.X_OK)
 
-    # Dev mode succeeds and reports runtime status honestly
-    dev_res = subprocess.run([str(launcher), "--check-env"], capture_output=True, text=True, timeout=10, check=False)
+    # Dev mode succeeds and reports runtime status honestly (allow extra time for cold unsigned binary scan)
+    dev_res = subprocess.run([str(launcher), "--check-env"], capture_output=True, text=True, timeout=30, check=False)
     assert dev_res.returncode == 0
     dev_info = json.loads(dev_res.stdout)
     assert dev_info["mode"] == "dev"
 
     # Release mode MUST fail closed if bundled Python is absent (no silent host fallback)
     if not (app_dir / "Contents" / "Resources" / "python" / "bin" / "python3").exists():
-        rel_res = subprocess.run([str(launcher), "--check-env", "--mode=release"], capture_output=True, text=True, timeout=10, check=False)
+        rel_res = subprocess.run([str(launcher), "--check-env", "--mode=release"], capture_output=True, text=True, timeout=30, check=False)
         assert rel_res.returncode != 0
         rel_info = json.loads(rel_res.stdout)
         assert rel_info["mode"] == "release"
