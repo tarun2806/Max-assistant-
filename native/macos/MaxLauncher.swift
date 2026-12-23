@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import WebKit
 
 /// Native macOS desktop host for MAX.app (AppKit + WKWebView).
@@ -56,20 +57,46 @@ func isPortInUse(port: UInt16) -> Bool {
     return rc == 0
 }
 
-func waitForHTTP(url: URL, timeoutSeconds: TimeInterval) -> Bool {
+private final class HTTPCheckResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ok = false
+    func setOK(_ value: Bool) {
+        lock.lock()
+        _ok = value
+        lock.unlock()
+    }
+    func isOK() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _ok
+    }
+}
+
+func waitForHTTP(url: URL, timeoutSeconds: TimeInterval, requireStatusJSON: Bool = false, isAlive: (() -> Bool)? = nil) -> Bool {
     let deadline = Date().addingTimeInterval(timeoutSeconds)
     let sem = DispatchSemaphore(value: 0)
     while Date() < deadline {
-        var ok = false
-        let task = URLSession.shared.dataTask(with: url) { _, resp, _ in
+        if let alive = isAlive, !alive() {
+            return false
+        }
+        let result = HTTPCheckResult()
+        let task = URLSession.shared.dataTask(with: url) { data, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                ok = true
+                if requireStatusJSON {
+                    if let d = data,
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       (obj["status"] as? String) == "ok" {
+                        result.setOK(true)
+                    }
+                } else {
+                    result.setOK(true)
+                }
             }
             sem.signal()
         }
         task.resume()
         _ = sem.wait(timeout: .now() + 1.0)
-        if ok { return true }
+        if result.isOK() { return true }
         Thread.sleep(forTimeInterval: 0.25)
     }
     return false
@@ -88,6 +115,112 @@ func appendLog(_ message: String, to logURL: URL) {
         }
     }
 }
+
+func generateEphemeralToken() -> String {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    return Data(bytes).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+}
+
+// Inline loopback-only static file + authenticated /api reverse proxy script.
+// Reads ephemeral token from env var (never written to disk, never exposed to JS).
+let localProxyScript = #"""
+import http.server, os, posixpath, sys, urllib.request, urllib.error
+
+FRONTEND_DIR = os.path.realpath(sys.argv[1])
+UI_PORT = int(sys.argv[2])
+API_PORT = int(sys.argv[3])
+EPHEMERAL_TOKEN = os.environ.get("MAX_ACCESS_TOKEN", "")
+ALLOWED_ORIGINS = {f"http://127.0.0.1:{UI_PORT}", f"http://localhost:{UI_PORT}"}
+ALLOWED_HOSTS = {f"127.0.0.1:{UI_PORT}", f"localhost:{UI_PORT}"}
+
+class MaxLocalHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=FRONTEND_DIR, **kwargs)
+
+    def log_message(self, fmt, *args):
+        pass  # Never log headers, tokens, or request bodies
+
+    def _validate_loopback(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in ALLOWED_HOSTS:
+            self.send_error(403, "Disallowed Host")
+            return False
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and origin not in ALLOWED_ORIGINS:
+            self.send_error(403, "Disallowed Origin")
+            return False
+        return True
+
+    def _proxy_api(self, method):
+        if not self._validate_loopback():
+            return
+        if not EPHEMERAL_TOKEN:
+            self.send_error(503, "Native host auth unavailable")
+            return
+        target_path = self.path[4:] or "/"
+        url = f"http://127.0.0.1:{API_PORT}{target_path}"
+        length = int(self.headers.get("Content-Length") or "0")
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {
+            "Authorization": f"Bearer {EPHEMERAL_TOKEN}",
+            "Host": f"127.0.0.1:{API_PORT}",
+        }
+        ctype = self.headers.get("Content-Type")
+        if ctype:
+            headers["Content-Type"] = ctype
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self.send_response(e.code)
+            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception:
+            self.send_error(502, "Backend unavailable")
+
+    def do_GET(self):
+        if self.path.startswith("/api/"):
+            return self._proxy_api("GET")
+        if not self._validate_loopback():
+            return
+        # SPA fallback: serve index.html for extension-less client routes
+        rel = self.path.split("?", 1)[0].lstrip("/")
+        full = os.path.realpath(os.path.join(FRONTEND_DIR, rel))
+        if rel and not os.path.exists(full) and "." not in os.path.basename(rel):
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def do_POST(self):
+        if self.path.startswith("/api/"):
+            return self._proxy_api("POST")
+        self.send_error(405)
+
+    def do_PUT(self):
+        if self.path.startswith("/api/"):
+            return self._proxy_api("PUT")
+        self.send_error(405)
+
+    def do_DELETE(self):
+        if self.path.startswith("/api/"):
+            return self._proxy_api("DELETE")
+        self.send_error(405)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", UI_PORT), MaxLocalHandler)
+server.serve_forever()
+"""#
 
 func findPython(resourcesURL: URL?, allowHostFallback: Bool) -> (path: String, bundled: Bool)? {
     if let bundled = resourcesURL?.appendingPathComponent("python/bin/python3").path,
@@ -123,12 +256,15 @@ func statusHTML(title: String, message: String) -> String {
 }
 
 final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+    private let stateLock = NSLock()
     private var window: NSWindow!
     private var webView: WKWebView!
     private var backendProc: Process?
     private var frontendProc: Process?
     private var lockFd: Int32 = -1
     private var shuttingDown = false
+    private var sigTermSource: DispatchSourceSignal?
+    private var sigIntSource: DispatchSourceSignal?
 
     private let support: URL
     private let logs: URL
@@ -181,8 +317,29 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
         NSApp.mainMenu = mainMenu
     }
 
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { [weak self] in
+            self?.stopOwnedProcesses()
+            NSApp.terminate(nil)
+        }
+        term.resume()
+        sigTermSource = term
+
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intr.setEventHandler { [weak self] in
+            self?.stopOwnedProcesses()
+            NSApp.terminate(nil)
+        }
+        intr.resume()
+        sigIntSource = intr
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
+        installSignalHandlers()
 
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -238,7 +395,14 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
             showError("ALREADY RUNNING", "Another MAX instance is already active. Please switch to the existing window.")
             return
         }
+        stateLock.lock()
+        if shuttingDown {
+            stateLock.unlock()
+            close(fd)
+            return
+        }
         lockFd = fd
+        stateLock.unlock()
 
         guard let python = pythonBin,
               let bDir = backendDir,
@@ -262,6 +426,7 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
             return
         }
 
+        let ephemeralToken = generateEphemeralToken()
         var cleanEnv = ProcessInfo.processInfo.environment
         cleanEnv.removeValue(forKey: "PYTHONPATH")
         cleanEnv["PYTHONNOUSERSITE"] = "1"
@@ -269,6 +434,7 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
         cleanEnv["MAX_LOGS_DIR"] = logs.path
         cleanEnv["MAX_HOST"] = "127.0.0.1"
         cleanEnv["PORT"] = String(backendPort)
+        cleanEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
 
         let bProc = Process()
         bProc.executableURL = URL(fileURLWithPath: python)
@@ -278,15 +444,19 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
 
         let fProc = Process()
         fProc.executableURL = URL(fileURLWithPath: python)
-        fProc.arguments = ["-B", "-m", "http.server", String(frontendPort), "--bind", "127.0.0.1", "--directory", fDir.path]
+        fProc.arguments = ["-B", "-c", localProxyScript, fDir.path, String(frontendPort), String(backendPort)]
         fProc.currentDirectoryURL = fDir
         fProc.environment = cleanEnv
 
         do {
             try bProc.run()
+            stateLock.lock()
             backendProc = bProc
+            stateLock.unlock()
             try fProc.run()
+            stateLock.lock()
             frontendProc = fProc
+            stateLock.unlock()
         } catch {
             appendLog("state=\(LaunchState.failed.rawValue) reason=spawn_failed", to: logFile)
             stopOwnedProcesses()
@@ -294,8 +464,18 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
             return
         }
 
-        let backendReady = waitForHTTP(url: URL(string: "http://127.0.0.1:\(backendPort)/status")!, timeoutSeconds: 25.0)
-        let frontendReady = waitForHTTP(url: URL(string: "http://127.0.0.1:\(frontendPort)/")!, timeoutSeconds: 10.0)
+        let backendReady = waitForHTTP(
+            url: URL(string: "http://127.0.0.1:\(backendPort)/status")!,
+            timeoutSeconds: 25.0,
+            requireStatusJSON: true,
+            isAlive: { bProc.isRunning }
+        )
+        let frontendReady = backendReady && waitForHTTP(
+            url: URL(string: "http://127.0.0.1:\(frontendPort)/")!,
+            timeoutSeconds: 10.0,
+            requireStatusJSON: false,
+            isAlive: { fProc.isRunning }
+        )
 
         if backendReady && frontendReady {
             appendLog("state=\(LaunchState.ready.rawValue) backend_pid=\(bProc.processIdentifier) frontend_pid=\(fProc.processIdentifier)", to: logFile)
@@ -323,16 +503,25 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
     }
 
     private func stopOwnedProcesses() {
-        if shuttingDown { return }
+        stateLock.lock()
+        if shuttingDown {
+            stateLock.unlock()
+            return
+        }
         shuttingDown = true
-        appendLog("state=\(LaunchState.shuttingDown.rawValue)", to: logFile)
-        terminateProcess(frontendProc)
-        terminateProcess(backendProc)
+        let fProc = frontendProc
+        let bProc = backendProc
+        let fd = lockFd
         frontendProc = nil
         backendProc = nil
-        if lockFd >= 0 {
-            close(lockFd)
-            lockFd = -1
+        lockFd = -1
+        stateLock.unlock()
+
+        appendLog("state=\(LaunchState.shuttingDown.rawValue)", to: logFile)
+        terminateProcess(fProc)
+        terminateProcess(bProc)
+        if fd >= 0 {
+            close(fd)
         }
     }
 

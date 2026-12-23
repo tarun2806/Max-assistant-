@@ -54,6 +54,7 @@ def test_info_plist_and_entitlements_valid():
     assert info["CFBundleIdentifier"] == "com.maxassistant.desktop"
     assert info["CFBundleShortVersionString"] == "1.0.0"
     assert info["CFBundleIconFile"] == "MAX"
+    assert info["LSMinimumSystemVersion"] == "14.0"
     assert info["LSUIElement"] is False
     for key in (
         "NSMicrophoneUsageDescription",

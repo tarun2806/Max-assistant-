@@ -23,14 +23,27 @@ import MaxMainLayout from '../layouts/MaxMainLayout';
 
 // --- CONSTANTS ---
 const getApiBaseUrl = () => {
+    // In production native host builds, API calls go same-origin via /api so the
+    // Swift/loopback host injects the ephemeral token server-side (never in JS).
+    if (!import.meta.env.DEV) {
+        return '/api';
+    }
     const host = typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1';
     return `http://${host === 'localhost' ? '127.0.0.1' : host}:8000`;
+};
+
+const getWsBaseUrl = () => {
+    if (!import.meta.env.DEV && typeof window !== 'undefined') {
+        const host = window.location.hostname === 'localhost' ? '127.0.0.1' : window.location.hostname;
+        return `ws://${host}:8000/ws`;
+    }
+    return `${getApiBaseUrl().replace('http', 'ws')}/ws`;
 };
 
 const API_BASE_URL = getApiBaseUrl();
 // Never embed a static bearer token in production builds; native desktop host mediates auth in prod.
 const AUTH_TOKEN = import.meta.env.DEV ? (import.meta.env.VITE_MAX_ACCESS_TOKEN || "") : "";
-const WS_URL = `${API_BASE_URL.replace('http', 'ws')}/ws`;
+const WS_URL = getWsBaseUrl();
 const WS_TICKET_URL = `${API_BASE_URL}/ws/ticket`;
 const HEALTH_URL = `${API_BASE_URL}/status`;
 if (AUTH_TOKEN) {
@@ -412,7 +425,7 @@ const Home = () => {
         catch (err) {
             const status = err?.response?.status;
             const msg = (status === 401 || status === 403)
-                ? "Authentication required (set VITE_MAX_ACCESS_TOKEN in frontend/.env.local)."
+                ? "Authentication required."
                 : "Connection Fault.";
             setMessages(prev => [...prev, { id: getUniqueId(), text: msg, sender: 'assistant', isError: true }]);
         }

@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -104,8 +104,44 @@ def _get_configured_token() -> str:
     return current.require_access_token()
 
 
-def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Validates Bearer token using constant-time comparison; never logs secrets."""
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "testserver"})
+
+
+def _is_allowed_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return True
+    normalized = origin.strip().rstrip("/")
+    current = load_settings(load_dotenv_file=False)
+    allowed = {o.rstrip("/") for o in current.cors_origins}
+    return normalized in allowed
+
+
+def _is_allowed_host(host_header: Optional[str]) -> bool:
+    if not host_header:
+        return True
+    host_only = host_header.strip().lower()
+    if host_only.startswith("["):
+        host_only = host_only.split("]")[0] + "]"
+    else:
+        host_only = host_only.split(":")[0]
+    return host_only in _ALLOWED_HOSTS
+
+
+def verify_token(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)):
+    """Validates Host/Origin and Bearer token using constant-time comparison; never logs secrets."""
+    if not _is_allowed_host(request.headers.get("host")):
+        logger.warning("API: Denied request with disallowed Host header.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Disallowed Host header",
+        )
+    if not _is_allowed_origin(request.headers.get("origin")):
+        logger.warning("API: Denied request with disallowed Origin header.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Disallowed Origin header",
+        )
+
     try:
         expected = _get_configured_token()
     except ConfigError:
@@ -130,7 +166,12 @@ class ConnectionManager:
         self.active_connections: List[WebSocket] = []
 
     async def connect(self, websocket: WebSocket, ticket: Optional[str] = None) -> bool:
-        """Accepts connection and validates single-use ticket (never logs ticket value)."""
+        """Accepts connection and validates Origin + single-use ticket (never logs ticket value)."""
+        if not _is_allowed_origin(websocket.headers.get("origin")):
+            logger.warning("WS: Denied connection attempt with disallowed Origin header.")
+            await websocket.close(code=4003)
+            return False
+
         await websocket.accept()
 
         if not ws_ticket_store.consume(ticket):
@@ -253,7 +294,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -743,11 +784,16 @@ def _get_memory_or_503():
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
 
+_SINGLE_USER_MEMORY_NAMESPACE = ""  # MAX is explicitly single-user; never trust client-supplied session_id for memory ownership.
+
+
 @app.get("/memory/status", dependencies=[Depends(verify_token)])
 async def memory_status(session_id: Optional[str] = Query(default=None)):
-    """Returns personal memory status (never exposes key material or content)."""
+    """Returns personal memory status (explicit single-user scope; never exposes key material)."""
     store = _get_memory_or_503()
-    return store.status(session_id=session_id)
+    data = store.status(session_id=_SINGLE_USER_MEMORY_NAMESPACE)
+    data["scope"] = "single_user"
+    return data
 
 
 @app.post("/memory/toggle", dependencies=[Depends(verify_token)])
@@ -765,10 +811,10 @@ async def memory_list_or_search(
 ):
     store = _get_memory_or_503()
     if q and q.strip():
-        matches = store.search(q.strip(), session_id=session_id, limit=limit)
-        return {"memories": [m.to_dict() for m in matches], "query": q.strip(), "corrupted": 0}
-    entries, corrupted = store.list(session_id=session_id, limit=limit)
-    return {"memories": [e.to_dict() for e in entries], "corrupted": corrupted}
+        matches = store.search(q.strip(), session_id=_SINGLE_USER_MEMORY_NAMESPACE, limit=limit)
+        return {"memories": [m.to_dict() for m in matches], "query": q.strip(), "corrupted": 0, "scope": "single_user"}
+    entries, corrupted = store.list(session_id=_SINGLE_USER_MEMORY_NAMESPACE, limit=limit)
+    return {"memories": [e.to_dict() for e in entries], "corrupted": corrupted, "scope": "single_user"}
 
 
 @app.post("/memory", dependencies=[Depends(verify_token)])
@@ -781,10 +827,10 @@ async def memory_create(req: MemoryCreateRequest):
             content=req.content,
             category=req.category,
             provenance=req.provenance,
-            session_id=(req.session_id or "").strip(),
+            session_id=_SINGLE_USER_MEMORY_NAMESPACE,
             tags=req.tags,
         )
-        return {"ok": True, "created": created, "memory": entry.to_dict()}
+        return {"ok": True, "created": created, "memory": entry.to_dict(), "scope": "single_user"}
     except MemoryDisabledError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except MemoryValidationError as exc:
@@ -804,7 +850,7 @@ async def memory_update(memory_id: str, req: MemoryUpdateRequest):
             content=req.content,
             category=req.category,
             tags=req.tags,
-            session_id=req.session_id,
+            session_id=_SINGLE_USER_MEMORY_NAMESPACE,
         )
     except MemoryValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
@@ -813,13 +859,13 @@ async def memory_update(memory_id: str, req: MemoryUpdateRequest):
 
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
-    return {"ok": True, "memory": updated.to_dict()}
+    return {"ok": True, "memory": updated.to_dict(), "scope": "single_user"}
 
 
 @app.delete("/memory/{memory_id}", dependencies=[Depends(verify_token)])
 async def memory_delete(memory_id: str, session_id: Optional[str] = Query(default=None)):
     store = _get_memory_or_503()
-    deleted = store.delete(memory_id, session_id=session_id)
+    deleted = store.delete(memory_id, session_id=_SINGLE_USER_MEMORY_NAMESPACE)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
     return {"ok": True, "deleted": memory_id}
@@ -830,15 +876,14 @@ async def memory_clear_all(req: MemoryClearRequest):
     """Clears stored memories only after explicit single-use CRITICAL confirmation."""
     from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
 
-    sid = (req.session_id or "").strip()
     perm = permission_manager.check(
         PermissionAction(
             tool_id="memory",
             action="clear_all",
             risk_level=RiskLevel.CRITICAL,
-            target=sid or "all_memories",
+            target="single_user_memories",
             requires_confirmation=True,
-            session_id=sid,
+            session_id=_SINGLE_USER_MEMORY_NAMESPACE,
         ),
         confirmation_token=req.confirmation_token,
     )
@@ -851,7 +896,7 @@ async def memory_clear_all(req: MemoryClearRequest):
             "audit_id": perm.audit_id,
         }
     store = _get_memory_or_503()
-    removed = store.clear_all(session_id=sid or None)
+    removed = store.clear_all(session_id=_SINGLE_USER_MEMORY_NAMESPACE)
     return {"ok": True, "state": "completed", "removed": removed, "audit_id": perm.audit_id}
 
 

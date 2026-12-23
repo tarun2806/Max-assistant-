@@ -1,26 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Signs, notarizes, and staples MAX.app and MAX-1.0.0-dev.dmg.
-# Requires environment variables (never hardcoded):
+# Signs, notarizes, staples, and verifies architecture-specific MAX release artifacts.
+# Required environment variables (never hardcoded):
+#   MAX_TARGET_ARCH="x86_64" | "arm64"   (defaults to host architecture)
 #   DEVELOPER_ID_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 #   NOTARY_PROFILE="max-notary-profile"  (stored via `xcrun notarytool store-credentials`)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="${ROOT_DIR}/dist-release/MAX.app"
-DMG_PATH="${ROOT_DIR}/dist-release/MAX-1.0.0-dev.dmg"
+ARCH="${MAX_TARGET_ARCH:-$(uname -m)}"
+
+if [[ "${ARCH}" != "arm64" && "${ARCH}" != "x86_64" ]]; then
+  echo "ERROR: Invalid MAX_TARGET_ARCH='${ARCH}'. Expected 'arm64' or 'x86_64'." >&2
+  exit 1
+fi
+
+APP_DIR="${ROOT_DIR}/dist-release/MAX-${ARCH}.app"
+DMG_PATH="${ROOT_DIR}/dist-release/MAX-${ARCH}.dmg"
 ENTITLEMENTS="${ROOT_DIR}/native/macos/max.entitlements"
 
 if [[ -z "${DEVELOPER_ID_IDENTITY:-}" ]]; then
-  echo "ERROR: DEVELOPER_ID_IDENTITY is not set." >&2
-  exit 1
+  echo "BLOCKED: DEVELOPER_ID_IDENTITY is not set. Cannot sign MAX-${ARCH}.app." >&2
+  exit 2
+fi
+if [[ -z "${NOTARY_PROFILE:-}" ]]; then
+  echo "BLOCKED: NOTARY_PROFILE is not set. Notarization cannot proceed." >&2
+  exit 2
 fi
 if [[ ! -d "${APP_DIR}" ]]; then
-  echo "ERROR: ${APP_DIR} not found. Run scripts/build_macos_app.sh first." >&2
+  echo "ERROR: ${APP_DIR} not found. Run scripts/build_macos_app.sh with MAX_TARGET_ARCH=${ARCH} first." >&2
+  exit 1
+fi
+if [[ ! -f "${ENTITLEMENTS}" ]]; then
+  echo "ERROR: Entitlements file missing at ${ENTITLEMENTS}." >&2
   exit 1
 fi
 
-echo "=== Signing nested Mach-O libraries (.dylib / .so) ==="
+# Guard against accidental development-only entitlements
+for forbidden in "com.apple.security.get-task-allow" "com.apple.security.cs.disable-library-validation" "com.apple.security.cs.allow-dyld-environment-variables"; do
+  if grep -q "${forbidden}" "${ENTITLEMENTS}"; then
+    echo "ERROR: Forbidden development entitlement '${forbidden}' detected in ${ENTITLEMENTS}." >&2
+    exit 3
+  fi
+done
+
+echo "=== Signing nested Mach-O libraries (.dylib / .so) for ${ARCH} ==="
 if [[ -d "${APP_DIR}/Contents/Resources/python" ]]; then
   while IFS= read -r -d '' lib; do
     codesign --force --options runtime --timestamp --sign "${DEVELOPER_ID_IDENTITY}" "${lib}"
@@ -33,7 +57,7 @@ if [[ -d "${APP_DIR}/Contents/Resources/python" ]]; then
   fi
 fi
 
-echo "=== Signing nested helper and launcher ==="
+echo "=== Signing nested helper, launcher, and outer app bundle ==="
 codesign --force --options runtime --timestamp \
   --entitlements "${ENTITLEMENTS}" \
   --sign "${DEVELOPER_ID_IDENTITY}" \
@@ -49,19 +73,21 @@ codesign --force --options runtime --timestamp \
   --sign "${DEVELOPER_ID_IDENTITY}" \
   "${APP_DIR}"
 
-echo "=== Verifying signatures ==="
+echo "=== Verifying application signature & Gatekeeper ==="
 codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+spctl --assess --type exec --verbose=2 "${APP_DIR}"
 
-echo "=== Creating and signing DMG ==="
+echo "=== Creating and signing DMG (${DMG_PATH}) ==="
 rm -f "${DMG_PATH}"
 hdiutil create -volname "MAX" -srcfolder "${APP_DIR}" -ov -format UDZO "${DMG_PATH}"
 codesign --force --timestamp --sign "${DEVELOPER_ID_IDENTITY}" "${DMG_PATH}"
 
-if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-  echo "=== Submitting for notarization ==="
-  xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
-  xcrun stapler staple "${DMG_PATH}"
-  spctl --assess --type open --context context:primary-signature --verbose "${DMG_PATH}"
-else
-  echo "NOTE: NOTARY_PROFILE not set; skipping notarization and stapling."
-fi
+echo "=== Submitting DMG for Apple notarization ==="
+xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+
+echo "=== Stapling and validating notarization ticket ==="
+xcrun stapler staple "${DMG_PATH}"
+xcrun stapler validate "${DMG_PATH}"
+spctl --assess --type open --context context:primary-signature --verbose=2 "${DMG_PATH}"
+
+echo "SUCCESS: MAX-${ARCH}.app and MAX-${ARCH}.dmg signed, notarized, stapled, and verified."

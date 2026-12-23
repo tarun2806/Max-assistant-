@@ -29,7 +29,18 @@ fi
 OUT_DIR="${ROOT_DIR}/dist-release"
 APP_DIR="${OUT_DIR}/MAX-${ARCH}.app"
 CONTENTS="${APP_DIR}/Contents"
-SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk"
+MIN_MACOS="${MAX_MIN_MACOS_VERSION:-14.0}"
+
+# Resolve SDK dynamically (avoid hardcoded developer-machine SDK paths)
+if [[ -n "${MAX_MACOS_SDK_PATH:-}" ]]; then
+  SDK_PATH="${MAX_MACOS_SDK_PATH}"
+else
+  SDK_PATH="$(xcrun --show-sdk-path 2>/dev/null || true)"
+fi
+if [[ -z "${SDK_PATH}" || ! -d "${SDK_PATH}" ]]; then
+  echo "ERROR: Could not locate a valid macOS SDK (set MAX_MACOS_SDK_PATH)." >&2
+  exit 1
+fi
 
 echo "=== Building MAX-${ARCH}.app (release_mode=${RELEASE_MODE}) ==="
 rm -rf "${APP_DIR}"
@@ -72,13 +83,13 @@ else
   echo "NOTE: MAX_PYTHON_RUNTIME_DIR not set; building dev artifact without bundled Python runtime."
 fi
 
-# Compile native Swift launcher & helper targeting the exact requested architecture
-SWIFT_TARGET="${ARCH}-apple-macosx15.4"
+# Compile native Swift launcher & helper targeting the exact arch & deployment target
+SWIFT_TARGET="${ARCH}-apple-macosx${MIN_MACOS}"
 swiftc -sdk "${SDK_PATH}" -target "${SWIFT_TARGET}" -O -o "${CONTENTS}/MacOS/MAX" "${ROOT_DIR}/native/macos/MaxLauncher.swift"
 swiftc -sdk "${SDK_PATH}" -target "${SWIFT_TARGET}" -O -o "${CONTENTS}/Helpers/MaxHost" "${ROOT_DIR}/native/macos/MaxHost.swift"
 chmod +x "${CONTENTS}/MacOS/MAX" "${CONTENTS}/Helpers/MaxHost"
 
-# Verify compiled binary architectures match target
+# Verify compiled binary architectures and minos match target
 for bin in "${CONTENTS}/MacOS/MAX" "${CONTENTS}/Helpers/MaxHost"; do
   BIN_ARCHS="$(lipo -archs "${bin}")"
   if [[ "${BIN_ARCHS}" != "${ARCH}" ]]; then
