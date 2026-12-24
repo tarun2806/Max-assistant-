@@ -903,4 +903,202 @@ def test_phase9b_ax_control_parsing_fallback_chrome_filter_and_limits():
     assert e_lim == ["Submit"] and len(c_lim) == 1
 
 
+def test_phase9g1_toolbar_ax_discovery_script_and_edge_cases(monkeypatch):
+    import subprocess
+    from core.platform.macos import MacOSAdapter
+
+    adapter = MacOSAdapter()
+    captured = []
+
+    def _run(cmd, **kw):
+        captured.append(cmd[-1])
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            "missing value\tShare\tAXButton\ttrue||missing value\tAdd Tags\tAXButton\ttrue||missing value\tclose button\tAXButton\ttrue||DisabledTool\t\tAXButton\tfalse||Share\t\tAXButton\ttrue",
+            "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    res = adapter.list_ui_elements(app_name="Finder", max_items=10, max_depth=3)
+    assert res["ok"] is True
+    assert "every toolbar of w" in captured[0]
+    assert "maxVisits to 120" in captured[0]
+    assert "if 3 >= 3 then" in captured[0]
+    assert res["limits"] == {"max_items": 10, "max_depth": 3, "max_visits": 120}
+    # Chrome excluded, disabled excluded from elements (retained in controls), duplicates preserved
+    assert res["elements"] == ["Share", "Add Tags", "Share"]
+    assert len(res["controls"]) == 4
+    assert res["controls"][2] == {"label": "DisabledTool", "role": "AXButton", "enabled": False}
+
+    # Empty toolbar / missing toolbar returns clean ok=True empty list
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    empty = adapter.list_ui_elements(app_name="NoToolbarApp")
+    assert empty["ok"] is True and empty["elements"] == [] and empty["controls"] == []
+
+    # Timeout handled cleanly
+    def _timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd="osascript", timeout=8)
+
+    monkeypatch.setattr(subprocess, "run", _timeout)
+    t_res = adapter.list_ui_elements(app_name="HungApp")
+    assert t_res["ok"] is False and t_res["error"] == "timeout"
+
+
+def test_phase9g3_click_resolver_parity_and_guards(monkeypatch):
+    import subprocess
+    from core.platform.macos import MacOSAdapter
+
+    adapter = MacOSAdapter()
+    captured = []
+
+    def _run_factory(stdout_text):
+        def _fn(cmd, **kw):
+            captured.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout_text, "")
+        return _fn
+
+    # Script covers identical hierarchy to list_ui_elements()
+    monkeypatch.setattr(subprocess, "run", _run_factory("CLICKED\ttoolbar_group\tAXButton\ttrue"))
+    ok = adapter.click_ui_element("Search", app_name="Finder")
+    assert ok["ok"] is True and ok["clicked"] == "Search" and ok["path"] == "toolbar_group"
+    s = captured[-1]
+    for marker in ("every button of w", "every toolbar of w", "every group of t", "every group of w", "maxVisits to 120"):
+        assert marker in s
+
+    # Dry-run resolves without clicking
+    monkeypatch.setattr(subprocess, "run", _run_factory("DRY_RUN\ttoolbar_group\tAXButton\ttrue"))
+    dr = adapter.click_ui_element("Search", app_name="Finder", dry_run=True)
+    assert dr["ok"] is True and dr["dry_run"] is True and dr["path"] == "toolbar_group"
+    assert "if false then" in captured[-1]
+
+    # Missing, ambiguous, disabled, chrome, and malformed responses rejected honestly
+    monkeypatch.setattr(subprocess, "run", _run_factory("NOT_FOUND"))
+    assert adapter.click_ui_element("Ghost", app_name="Finder")["error"] == "target_not_found"
+
+    monkeypatch.setattr(subprocess, "run", _run_factory("AMBIGUOUS\t2"))
+    assert adapter.click_ui_element("Save", app_name="Notes")["error"] == "ambiguous_target"
+
+    monkeypatch.setattr(subprocess, "run", _run_factory("DISABLED\ttoolbar"))
+    assert adapter.click_ui_element("Share", app_name="Finder")["error"] == "target_disabled"
+
+    assert adapter.click_ui_element("close button", app_name="Finder")["error"] == "window_chrome_blocked"
+
+    monkeypatch.setattr(subprocess, "run", _run_factory("GARBAGE_OUTPUT"))
+    assert adapter.click_ui_element("Search", app_name="Finder")["error"] == "ui_click_failed"
+
+
+def test_phase9g6_role_aware_discovery_and_strict_resolution(monkeypatch):
+    import subprocess
+    from core.platform.macos import MacOSAdapter
+
+    adapter = MacOSAdapter()
+
+    # Unsupported role rejected without calling osascript
+    bad = adapter.resolve_ui_control("Search", role="AXImage", app_name="Finder")
+    assert bad["ok"] is False and bad["error"] == "unsupported_role"
+
+    raw = "||".join([
+        "missing value\tsearch text field\tAXTextField\ttrue\ttoolbar_group",
+        "Search\t\tAXButton\ttrue\ttoolbar",
+        "missing value\tcolumn view\tAXPopUpButton\ttrue\ttoolbar_group",
+        "Enable Sync\t\tAXCheckBox\tfalse\twindow_group",
+        "missing value\tclose button\tAXButton\ttrue\twindow",
+        "Save\t\tAXButton\ttrue\twindow",
+        "Save\t\tAXButton\ttrue\ttoolbar",
+    ])
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, raw, ""))
+
+    all_c = adapter.list_ui_controls(app_name="Finder")
+    assert all_c["ok"] is True
+    roles_found = {c["role"] for c in all_c["controls"]}
+    assert roles_found == {"AXTextField", "AXButton", "AXPopUpButton", "AXCheckBox"}
+    # Window chrome filtered out; disabled kept in controls but not in elements
+    assert all(c["label"].lower() != "close button" for c in all_c["controls"])
+    assert "Enable Sync" not in all_c["elements"]
+
+    # Strict role matching: AXTextField never coerces to AXButton
+    tf = adapter.resolve_ui_control("search text field", role="AXTextField", app_name="Finder")
+    assert tf["ok"] is True and tf["control"]["role"] == "AXTextField" and tf["control"]["path"] == "toolbar_group"
+    wrong_role = adapter.resolve_ui_control("search text field", role="AXButton", app_name="Finder")
+    assert wrong_role["ok"] is False and wrong_role["error"] == "target_not_found"
+
+    # Disabled & duplicate rejections
+    dis = adapter.resolve_ui_control("Enable Sync", role="AXCheckBox", app_name="Finder")
+    assert dis["ok"] is False and dis["error"] == "target_disabled"
+    dup = adapter.resolve_ui_control("Save", role="AXButton", app_name="Finder")
+    assert dup["ok"] is False and dup["error"] == "ambiguous_target"
+
+    # Timeout handled cleanly
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="osascript", timeout=8)))
+    assert adapter.list_ui_controls(app_name="Hung")["error"] == "timeout"
+
+
+def test_phase9g10_extended_containers_and_limits(monkeypatch):
+    import subprocess
+    from core.platform.macos import MacOSAdapter
+
+    adapter = MacOSAdapter()
+    assert {"AXWindow", "AXToolbar", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXTabGroup", "AXSheet"}.issubset(
+        adapter.SUPPORTED_AX_CONTAINERS
+    )
+    assert "AXWebArea" not in adapter.SUPPORTED_AX_CONTAINERS
+
+    captured = []
+    raw = "||".join([
+        "Filter\t\tAXTextField\ttrue\tsplit_group",
+        "Notes Search\t\tAXTextField\ttrue\tsplit_scroll_area",
+        "General\t\tAXRadioButton\ttrue\ttab_group",
+        "Confirm\t\tAXButton\ttrue\tsheet",
+        "Confirm\t\tAXButton\ttrue\tscroll_area",
+    ])
+
+    def _run(cmd, **kw):
+        captured.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, raw, "")
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    res = adapter.list_ui_controls(app_name="System Settings", max_items=10, max_depth=3)
+    assert res["ok"] is True
+    s = captured[0]
+    for marker in ("every sheet of w", "every splitter group of w", "every scroll area of sg", "every tab group of w", "every scroll area of w", "maxVisits to 120"):
+        assert marker in s
+    paths = {c["path"] for c in res["controls"]}
+    assert paths == {"split_group", "split_scroll_area", "tab_group", "sheet", "scroll_area"}
+    # Duplicate labels across nested containers remain ambiguous
+    dup = adapter.resolve_ui_control("Confirm", role="AXButton", app_name="System Settings")
+    assert dup["ok"] is False and dup["error"] == "ambiguous_target"
+
+
+def test_phase9g11_native_ax_adapter_availability_and_guards(monkeypatch):
+    from core.platform.macos_ax import NativeAXAdapter, SUPPORTED_AX_ROLES
+
+    nx = NativeAXAdapter()
+    assert nx.is_available() is True
+
+    # Permission denied returns structured error cleanly
+    monkeypatch.setattr(nx, "is_trusted", lambda: False)
+    denied = nx.list_ui_controls("Finder")
+    assert denied["ok"] is False and denied["error"] == "accessibility_permission_denied"
+
+    # Unsupported role rejected without calling AX tree
+    monkeypatch.setattr(nx, "is_trusted", lambda: True)
+    bad_role = nx.list_ui_controls("Finder", roles=["AXWebArea"])
+    assert bad_role["ok"] is False and bad_role["error"] == "unsupported_role"
+
+    # App not running returns clean structured error
+    monkeypatch.setattr(nx, "_find_pid_by_name", lambda name: None)
+    missing = nx.list_ui_controls("NonExistentApp12345")
+    assert missing["ok"] is False and missing["error"] == "app_not_running"
+
+    # Approved roles stay bounded & AXWebArea excluded
+    assert "AXWebArea" not in SUPPORTED_AX_ROLES
+    assert {"AXButton", "AXTextField", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXMenuButton"} == SUPPORTED_AX_ROLES
+
+
+
+
+
+
+
 

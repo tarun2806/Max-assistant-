@@ -638,8 +638,10 @@ def test_macos_accessibility_chrome_tabs_and_screenshot_validation(monkeypatch, 
 
     # 2. Successful UI listing & click
     def _ok_ui(cmd, **kwargs):
-        if "collectButtons" in cmd[-1]:
+        if "emitBtn" in cmd[-1]:
             return subprocess.CompletedProcess(cmd, 0, "Back||Forward||Reload", "")
+        if "checkBtn" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 0, "CLICKED\twindow\tAXButton\ttrue", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", _ok_ui)

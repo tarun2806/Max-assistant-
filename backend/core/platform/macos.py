@@ -124,6 +124,492 @@ class MacOSAdapter(PlatformAdapter):
         "full screen button",
     })
 
+    SUPPORTED_AX_ROLES = frozenset({
+        "AXButton",
+        "AXTextField",
+        "AXPopUpButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXMenuButton",
+    })
+
+    SUPPORTED_AX_CONTAINERS = frozenset({
+        "AXWindow",
+        "AXToolbar",
+        "AXGroup",
+        "AXSplitGroup",
+        "AXScrollArea",
+        "AXTabGroup",
+        "AXSheet",
+    })
+
+    def list_ui_controls(
+        self,
+        app_name: Optional[str] = None,
+        roles: Optional[List[str]] = None,
+        max_items: int = 25,
+        max_depth: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Role-aware bounded Accessibility discovery across window, toolbar,
+        toolbar_group, and window_group containers. Never executes actions.
+        """
+        import time as _time
+
+        requested_roles = (
+            [r for r in roles if r in self.SUPPORTED_AX_ROLES]
+            if roles is not None
+            else sorted(self.SUPPORTED_AX_ROLES)
+        )
+        if not requested_roles:
+            return {"ok": False, "error": "unsupported_role", "elements": [], "controls": []}
+
+        target = (app_name or "").strip() or self.get_frontmost_app()
+        if not target:
+            return {"ok": False, "error": "no_frontmost_app", "elements": [], "controls": []}
+
+        safe = target.replace("\\", "\\\\").replace('"', '\\"')
+        limit = max(1, min(100, int(max_items)))
+        depth = max(1, min(4, int(max_depth)))
+        role_set_as = "{" + ", ".join(f'"{r}"' for r in requested_roles) + "}"
+
+        script = (
+            f'set maxItems to {limit}\n'
+            f'set maxVisits to 120\n'
+            f'set visited to 0\n'
+            f'set allowedRoles to {role_set_as}\n'
+            f'set outList to {{}}\n'
+            f'on emitCtrl(e, pathTag, allowedRoles, outListRef)\n'
+            f'  tell application "System Events"\n'
+            f'    set bRole to ""\n'
+            f'    try\n'
+            f'      set bRole to (role of e) as text\n'
+            f'    end try\n'
+            f'    if allowedRoles does not contain bRole then return\n'
+            f'    set bName to ""\n'
+            f'    set bDesc to ""\n'
+            f'    set bEn to "true"\n'
+            f'    try\n'
+            f'      set bName to (name of e) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bDesc to (description of e) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bEn to (enabled of e) as text\n'
+            f'    end try\n'
+            f'    set end of outListRef to bName & (ASCII character 9) & bDesc & (ASCII character 9) & bRole & (ASCII character 9) & bEn & (ASCII character 9) & pathTag\n'
+            f'  end tell\n'
+            f'end emitCtrl\n'
+            f'tell application "System Events" to tell process "{safe}"\n'
+            f'  if (count of windows) = 0 then return ""\n'
+            f'  set w to front window\n'
+            f'  try\n'
+            f'    repeat with e in (every UI element of w)\n'
+            f'      if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'      set visited to visited + 1\n'
+            f'      my emitCtrl(e, "window", allowedRoles, outList)\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  if {depth} >= 2 then\n'
+            f'    try\n'
+            f'      repeat with t in (every toolbar of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with e in (every UI element of t)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitCtrl(e, "toolbar", allowedRoles, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'        if {depth} >= 3 then\n'
+            f'          try\n'
+            f'            repeat with tg in (every group of t)\n'
+            f'              if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'              try\n'
+            f'                repeat with e in (every UI element of tg)\n'
+            f'                  if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'                  set visited to visited + 1\n'
+            f'                  my emitCtrl(e, "toolbar_group", allowedRoles, outList)\n'
+            f'                end repeat\n'
+            f'              end try\n'
+            f'            end repeat\n'
+            f'          end try\n'
+            f'        end if\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      repeat with g in (every group of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with e in (every UI element of g)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitCtrl(e, "window_group", allowedRoles, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      repeat with sh in (every sheet of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with e in (every UI element of sh)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitCtrl(e, "sheet", allowedRoles, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      repeat with sg in (every splitter group of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with e in (every UI element of sg)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitCtrl(e, "split_group", allowedRoles, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'        if {depth} >= 3 then\n'
+            f'          try\n'
+            f'            repeat with sa in (every scroll area of sg)\n'
+            f'              if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'              try\n'
+            f'                repeat with e in (every UI element of sa)\n'
+            f'                  if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'                  set visited to visited + 1\n'
+            f'                  my emitCtrl(e, "split_scroll_area", allowedRoles, outList)\n'
+            f'                end repeat\n'
+            f'              end try\n'
+            f'            end repeat\n'
+            f'          end try\n'
+            f'        end if\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      repeat with tabg in (every tab group of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with e in (every UI element of tabg)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitCtrl(e, "tab_group", allowedRoles, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      repeat with sa in (every scroll area of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with e in (every UI element of sa)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitCtrl(e, "scroll_area", allowedRoles, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'  end if\n'
+            f'end tell\n'
+            f'set AppleScript\'s text item delimiters to "||"\n'
+            f'return outList as text'
+        )
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "timeout", "elements": [], "controls": []}
+        if result.returncode != 0:
+            if self._is_accessibility_error(result.stderr):
+                return {"ok": False, "error": "accessibility_permission_denied", "elements": [], "controls": []}
+            return {"ok": False, "error": "ui_inspect_failed", "elements": [], "controls": []}
+
+        discovered_at = _time.monotonic()
+        controls: List[Dict[str, Any]] = []
+        elements: List[str] = []
+        for entry in (result.stdout or "").strip().split("||"):
+            parts = entry.split("\t")
+            if len(parts) < 5:
+                continue
+            name_raw, desc_raw, role_raw, enabled_raw, path_raw = (p.strip() for p in parts[:5])
+            name = "" if name_raw == "missing value" else name_raw
+            desc = "" if desc_raw == "missing value" else desc_raw
+            label = name or desc
+            if not label or label.lower() in self._WINDOW_CHROME_LABELS:
+                continue
+            if role_raw not in self.SUPPORTED_AX_ROLES:
+                continue
+            enabled = enabled_raw.lower() != "false"
+            controls.append({"label": label, "role": role_raw, "enabled": enabled, "path": path_raw})
+            if enabled:
+                elements.append(label)
+            if len(controls) >= limit:
+                break
+        return {
+            "ok": True,
+            "app": target,
+            "elements": elements,
+            "controls": controls,
+            "discovered_at": discovered_at,
+            "limits": {"max_items": limit, "max_depth": depth, "max_visits": 120},
+        }
+
+    def resolve_ui_control(
+        self,
+        label: str,
+        role: str,
+        app_name: Optional[str] = None,
+        max_items: int = 25,
+        max_depth: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Strictly resolves a single enabled control matching exact label and exact
+        role. Never coerces roles (e.g. AXButton will never match AXTextField).
+        """
+        clean_label = (label or "").strip()
+        clean_role = (role or "").strip()
+        if not clean_label:
+            return {"ok": False, "error": "missing_label"}
+        if clean_role not in self.SUPPORTED_AX_ROLES:
+            return {"ok": False, "error": "unsupported_role", "role": clean_role}
+
+        res = self.list_ui_controls(app_name=app_name, roles=[clean_role], max_items=max_items, max_depth=max_depth)
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error")}
+
+        exact = [
+            c for c in (res.get("controls") or [])
+            if c.get("role") == clean_role and c.get("label", "").lower() == clean_label.lower()
+        ]
+        if not exact:
+            return {"ok": False, "error": "target_not_found", "app": res.get("app"), "label": clean_label, "role": clean_role}
+        if len(exact) > 1:
+            return {"ok": False, "error": "ambiguous_target", "app": res.get("app"), "label": clean_label, "role": clean_role, "candidates": exact[:10]}
+        ctrl = exact[0]
+        if not ctrl.get("enabled", True):
+            return {"ok": False, "error": "target_disabled", "app": res.get("app"), "control": ctrl}
+        return {
+            "ok": True,
+            "app": res.get("app"),
+            "control": ctrl,
+            "discovered_at": res.get("discovered_at"),
+        }
+
+    def focus_ui_text_field_verified(
+        self,
+        label: str,
+        app_name: Optional[str] = None,
+        role: str = "AXTextField",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Focus-only Accessibility operation for a unique enabled AXTextField.
+        Never types, pastes, submits, clicks, or sends keyboard shortcuts.
+        Requires AXFocusedUIElement read-back to report verified=True.
+        """
+        clean_label = (label or "").strip()
+        clean_role = (role or "").strip()
+        if not clean_label:
+            return {"ok": False, "verified": False, "error": "missing_label"}
+        if clean_role != "AXTextField":
+            return {"ok": False, "verified": False, "error": "unsupported_role", "role": clean_role}
+
+        target = (app_name or "").strip() or self.get_frontmost_app()
+        if not target:
+            return {"ok": False, "verified": False, "error": "no_frontmost_app"}
+
+        safe_app = target.replace("\\", "\\\\").replace('"', '\\"')
+        safe_label = clean_label.replace("\\", "\\\\").replace('"', '\\"')
+        do_focus = "false" if dry_run else "true"
+        script = (
+            f'set maxVisits to 120\n'
+            f'set visited to 0\n'
+            f'set targetLabel to "{safe_label}"\n'
+            f'set matchCount to 0\n'
+            f'set matchedEl to missing value\n'
+            f'set matchedPath to ""\n'
+            f'set matchedEn to "true"\n'
+            f'on checkTF(e, pathTag, targetLabel, matchCountRef, matchedElRef, matchedPathRef, matchedEnRef)\n'
+            f'  tell application "System Events"\n'
+            f'    set bRole to ""\n'
+            f'    try\n'
+            f'      set bRole to (role of e) as text\n'
+            f'    end try\n'
+            f'    if bRole is not "AXTextField" then return\n'
+            f'    set bName to ""\n'
+            f'    set bDesc to ""\n'
+            f'    try\n'
+            f'      set bName to (name of e) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bDesc to (description of e) as text\n'
+            f'    end try\n'
+            f'    if bName is "missing value" then set bName to ""\n'
+            f'    if bDesc is "missing value" then set bDesc to ""\n'
+            f'    set effLabel to bName\n'
+            f'    if effLabel is "" then set effLabel to bDesc\n'
+            f'    if effLabel is targetLabel then\n'
+            f'      set contents of matchCountRef to (contents of matchCountRef) + 1\n'
+            f'      if (contents of matchCountRef) = 1 then\n'
+            f'        set contents of matchedElRef to e\n'
+            f'        set contents of matchedPathRef to pathTag\n'
+            f'        try\n'
+            f'          set contents of matchedEnRef to (enabled of e) as text\n'
+            f'        end try\n'
+            f'      end if\n'
+            f'    end if\n'
+            f'  end tell\n'
+            f'end checkTF\n'
+            f'tell application "System Events" to tell process "{safe_app}"\n'
+            f'  if (count of windows) = 0 then return "NO_WINDOW"\n'
+            f'  set w to front window\n'
+            f'  try\n'
+            f'    repeat with e in (every UI element of w)\n'
+            f'      if visited >= maxVisits then exit repeat\n'
+            f'      set visited to visited + 1\n'
+            f'      my checkTF(e, "window", targetLabel, a reference to matchCount, a reference to matchedEl, a reference to matchedPath, a reference to matchedEn)\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  try\n'
+            f'    repeat with t in (every toolbar of w)\n'
+            f'      if visited >= maxVisits then exit repeat\n'
+            f'      try\n'
+            f'        repeat with e in (every UI element of t)\n'
+            f'          if visited >= maxVisits then exit repeat\n'
+            f'          set visited to visited + 1\n'
+            f'          my checkTF(e, "toolbar", targetLabel, a reference to matchCount, a reference to matchedEl, a reference to matchedPath, a reference to matchedEn)\n'
+            f'        end repeat\n'
+            f'      end try\n'
+            f'      try\n'
+            f'        repeat with tg in (every group of t)\n'
+            f'          if visited >= maxVisits then exit repeat\n'
+            f'          try\n'
+            f'            repeat with e in (every UI element of tg)\n'
+            f'              if visited >= maxVisits then exit repeat\n'
+            f'              set visited to visited + 1\n'
+            f'              my checkTF(e, "toolbar_group", targetLabel, a reference to matchCount, a reference to matchedEl, a reference to matchedPath, a reference to matchedEn)\n'
+            f'            end repeat\n'
+            f'          end try\n'
+            f'        end repeat\n'
+            f'      end try\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  try\n'
+            f'    repeat with g in (every group of w)\n'
+            f'      if visited >= maxVisits then exit repeat\n'
+            f'      try\n'
+            f'        repeat with e in (every UI element of g)\n'
+            f'          if visited >= maxVisits then exit repeat\n'
+            f'          set visited to visited + 1\n'
+            f'          my checkTF(e, "window_group", targetLabel, a reference to matchCount, a reference to matchedEl, a reference to matchedPath, a reference to matchedEn)\n'
+            f'        end repeat\n'
+            f'      end try\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  if matchCount = 0 then return "NOT_FOUND"\n'
+            f'  if matchCount > 1 then return "AMBIGUOUS" & (ASCII character 9) & (matchCount as text)\n'
+            f'  if matchedEn is "false" then return "DISABLED" & (ASCII character 9) & matchedPath\n'
+            f'  if {do_focus} then\n'
+            f'    try\n'
+            f'      set focused of matchedEl to true\n'
+            f'    on error\n'
+            f'      return "FOCUS_UNSUPPORTED" & (ASCII character 9) & matchedPath\n'
+            f'    end try\n'
+            f'    set fRole to ""\n'
+            f'    set fName to ""\n'
+            f'    set fDesc to ""\n'
+            f'    try\n'
+            f'      set fEl to value of attribute "AXFocusedUIElement"\n'
+            f'      set fRole to (role of fEl) as text\n'
+            f'      try\n'
+            f'        set fName to (name of fEl) as text\n'
+            f'      end try\n'
+            f'      try\n'
+            f'        set fDesc to (description of fEl) as text\n'
+            f'      end try\n'
+            f'    on error\n'
+            f'      return "VERIFY_UNAVAILABLE" & (ASCII character 9) & matchedPath\n'
+            f'    end try\n'
+            f'    return "FOCUSED" & (ASCII character 9) & matchedPath & (ASCII character 9) & fRole & (ASCII character 9) & fName & (ASCII character 9) & fDesc\n'
+            f'  end if\n'
+            f'  return "DRY_RUN" & (ASCII character 9) & matchedPath & (ASCII character 9) & "AXTextField" & (ASCII character 9) & matchedEn\n'
+            f'end tell'
+        )
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "verified": False, "error": "timeout", "status": "uncertain_outcome"}
+        if result.returncode != 0:
+            if self._is_accessibility_error(result.stderr):
+                return {"ok": False, "verified": False, "error": "accessibility_permission_denied"}
+            return {"ok": False, "verified": False, "error": "focus_failed", "message": (result.stderr or "").strip()[:160]}
+
+        out_line = (result.stdout or "").strip()
+        parts = out_line.split("\t")
+        tag = parts[0] if parts else ""
+        if tag in ("NOT_FOUND", "NO_WINDOW"):
+            return {"ok": False, "verified": False, "error": "target_not_found", "app": target, "label": clean_label}
+        if tag == "AMBIGUOUS":
+            return {"ok": False, "verified": False, "error": "ambiguous_target", "app": target, "label": clean_label}
+        if tag == "DISABLED":
+            return {"ok": False, "verified": False, "error": "target_disabled", "app": target, "label": clean_label}
+        if tag == "FOCUS_UNSUPPORTED":
+            return {"ok": False, "verified": False, "error": "focus_unsupported", "app": target, "label": clean_label}
+        if tag == "VERIFY_UNAVAILABLE":
+            return {"ok": False, "verified": False, "status": "uncertain_outcome", "error": "focus_verification_unavailable", "app": target, "label": clean_label}
+        if tag == "DRY_RUN":
+            return {
+                "ok": True,
+                "dry_run": True,
+                "verified": False,
+                "app": target,
+                "label": clean_label,
+                "role": "AXTextField",
+                "path": parts[1] if len(parts) > 1 else None,
+                "enabled": (parts[3].lower() != "false") if len(parts) > 3 else True,
+            }
+        if tag == "FOCUSED":
+            f_role = parts[2].strip() if len(parts) > 2 else ""
+            f_name = "" if (len(parts) <= 3 or parts[3].strip() == "missing value") else parts[3].strip()
+            f_desc = "" if (len(parts) <= 4 or parts[4].strip() == "missing value") else parts[4].strip()
+            eff = f_name or f_desc
+            if f_role == "AXTextField" and eff.lower() == clean_label.lower():
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "app": target,
+                    "focused": clean_label,
+                    "role": "AXTextField",
+                    "path": parts[1] if len(parts) > 1 else None,
+                }
+            return {
+                "ok": False,
+                "verified": False,
+                "status": "uncertain_outcome",
+                "error": "focus_verification_mismatch",
+                "app": target,
+                "label": clean_label,
+                "observed_role": f_role,
+                "observed_label": eff,
+            }
+        return {"ok": False, "verified": False, "error": "focus_failed", "message": f"Unexpected AX response: {out_line[:80]}"}
+
     @classmethod
     def _parse_ax_controls(
         cls,
@@ -183,54 +669,81 @@ class MacOSAdapter(PlatformAdapter):
         limit = max(1, min(100, int(max_items)))
         depth = max(1, min(4, int(max_depth)))
         script = (
-            f'property maxItems : {limit}\n'
-            f'property maxDepth : {depth}\n'
-            f'property maxVisits : 120\n'
-            f'property visited : 0\n'
-            f'property outList : {{}}\n'
-            f'on collectButtons(container, curDepth)\n'
-            f'  if (count of outList) >= maxItems or visited >= maxVisits or curDepth > maxDepth then return\n'
-            f'  tell application "System Events"\n'
-            f'    try\n'
-            f'      set btnList to buttons of container\n'
-            f'      repeat with b in btnList\n'
-            f'        if (count of outList) >= maxItems or visited >= maxVisits then return\n'
-            f'        set visited to visited + 1\n'
-            f'        set bName to ""\n'
-            f'        set bDesc to ""\n'
-            f'        set bRole to "AXButton"\n'
-            f'        set bEn to "true"\n'
-            f'        try\n'
-            f'          set bName to (name of b) as text\n'
-            f'        end try\n'
-            f'        try\n'
-            f'          set bDesc to (description of b) as text\n'
-            f'        end try\n'
-            f'        try\n'
-            f'          set bRole to (role of b) as text\n'
-            f'        end try\n'
-            f'        try\n'
-            f'          set bEn to (enabled of b) as text\n'
-            f'        end try\n'
-            f'        set end of outList to bName & (ASCII character 9) & bDesc & (ASCII character 9) & bRole & (ASCII character 9) & bEn\n'
-            f'      end repeat\n'
-            f'    end try\n'
-            f'    if curDepth < maxDepth then\n'
-            f'      try\n'
-            f'        set grpList to groups of container\n'
-            f'        repeat with g in grpList\n'
-            f'          if (count of outList) >= maxItems or visited >= maxVisits then return\n'
-            f'          my collectButtons(g, curDepth + 1)\n'
-            f'        end repeat\n'
-            f'      end try\n'
-            f'    end if\n'
-            f'  end tell\n'
-            f'end collectButtons\n'
+            f'set maxItems to {limit}\n'
+            f'set maxVisits to 120\n'
             f'set visited to 0\n'
             f'set outList to {{}}\n'
+            f'on emitBtn(b, outListRef)\n'
+            f'  tell application "System Events"\n'
+            f'    set bName to ""\n'
+            f'    set bDesc to ""\n'
+            f'    set bRole to "AXButton"\n'
+            f'    set bEn to "true"\n'
+            f'    try\n'
+            f'      set bName to (name of b) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bDesc to (description of b) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bRole to (role of b) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bEn to (enabled of b) as text\n'
+            f'    end try\n'
+            f'    set end of outListRef to bName & (ASCII character 9) & bDesc & (ASCII character 9) & bRole & (ASCII character 9) & bEn\n'
+            f'  end tell\n'
+            f'end emitBtn\n'
             f'tell application "System Events" to tell process "{safe}"\n'
             f'  if (count of windows) = 0 then return ""\n'
-            f'  my collectButtons(front window, 1)\n'
+            f'  set w to front window\n'
+            f'  try\n'
+            f'    repeat with b in (every button of w)\n'
+            f'      if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'      set visited to visited + 1\n'
+            f'      my emitBtn(b, outList)\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  if {depth} >= 2 then\n'
+            f'    try\n'
+            f'      repeat with t in (every toolbar of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with b in (every button of t)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitBtn(b, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'        if {depth} >= 3 then\n'
+            f'          try\n'
+            f'            repeat with tg in (every group of t)\n'
+            f'              if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'              try\n'
+            f'                repeat with b in (every button of tg)\n'
+            f'                  if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'                  set visited to visited + 1\n'
+            f'                  my emitBtn(b, outList)\n'
+            f'                end repeat\n'
+            f'              end try\n'
+            f'            end repeat\n'
+            f'          end try\n'
+            f'        end if\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      repeat with g in (every group of w)\n'
+            f'        if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'        try\n'
+            f'          repeat with b in (every button of g)\n'
+            f'            if (count of outList) >= maxItems or visited >= maxVisits then exit repeat\n'
+            f'            set visited to visited + 1\n'
+            f'            my emitBtn(b, outList)\n'
+            f'          end repeat\n'
+            f'        end try\n'
+            f'      end repeat\n'
+            f'    end try\n'
+            f'  end if\n'
             f'end tell\n'
             f'set AppleScript\'s text item delimiters to "||"\n'
             f'return outList as text'
@@ -266,22 +779,133 @@ class MacOSAdapter(PlatformAdapter):
             "limits": {"max_items": limit, "max_depth": depth, "max_visits": 120},
         }
 
-    def click_ui_element(self, label: str, app_name: Optional[str] = None) -> Dict[str, Any]:
-        """Clicks a named button in the target or frontmost window via Accessibility APIs."""
+    @staticmethod
+    def _build_bounded_ax_click_script(
+        safe_app: str,
+        safe_label: str,
+        max_visits: int = 120,
+        dry_run: bool = False,
+    ) -> str:
+        """
+        Builds a flat, bounded AppleScript mirroring list_ui_elements() across:
+          window -> toolbar -> toolbar_group -> window_group.
+        Matches name first, description second (exact), rejects missing/ambiguous/disabled.
+        """
+        do_click = "false" if dry_run else "true"
+        return (
+            f'set maxVisits to {int(max_visits)}\n'
+            f'set visited to 0\n'
+            f'set targetLabel to "{safe_label}"\n'
+            f'set matchCount to 0\n'
+            f'set matchedBtn to missing value\n'
+            f'set matchedPath to ""\n'
+            f'set matchedRole to "AXButton"\n'
+            f'set matchedEn to "true"\n'
+            f'on checkBtn(b, pathTag, targetLabel, matchCountRef, matchedBtnRef, matchedPathRef, matchedRoleRef, matchedEnRef)\n'
+            f'  tell application "System Events"\n'
+            f'    set bName to ""\n'
+            f'    set bDesc to ""\n'
+            f'    try\n'
+            f'      set bName to (name of b) as text\n'
+            f'    end try\n'
+            f'    try\n'
+            f'      set bDesc to (description of b) as text\n'
+            f'    end try\n'
+            f'    if bName is "missing value" then set bName to ""\n'
+            f'    if bDesc is "missing value" then set bDesc to ""\n'
+            f'    set effLabel to bName\n'
+            f'    if effLabel is "" then set effLabel to bDesc\n'
+            f'    if effLabel is targetLabel then\n'
+            f'      set contents of matchCountRef to (contents of matchCountRef) + 1\n'
+            f'      if (contents of matchCountRef) = 1 then\n'
+            f'        set contents of matchedBtnRef to b\n'
+            f'        set contents of matchedPathRef to pathTag\n'
+            f'        try\n'
+            f'          set contents of matchedRoleRef to (role of b) as text\n'
+            f'        end try\n'
+            f'        try\n'
+            f'          set contents of matchedEnRef to (enabled of b) as text\n'
+            f'        end try\n'
+            f'      end if\n'
+            f'    end if\n'
+            f'  end tell\n'
+            f'end checkBtn\n'
+            f'tell application "System Events" to tell process "{safe_app}"\n'
+            f'  if (count of windows) = 0 then return "NO_WINDOW"\n'
+            f'  set w to front window\n'
+            f'  try\n'
+            f'    repeat with b in (every button of w)\n'
+            f'      if visited >= maxVisits then exit repeat\n'
+            f'      set visited to visited + 1\n'
+            f'      my checkBtn(b, "window", targetLabel, a reference to matchCount, a reference to matchedBtn, a reference to matchedPath, a reference to matchedRole, a reference to matchedEn)\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  try\n'
+            f'    repeat with t in (every toolbar of w)\n'
+            f'      if visited >= maxVisits then exit repeat\n'
+            f'      try\n'
+            f'        repeat with b in (every button of t)\n'
+            f'          if visited >= maxVisits then exit repeat\n'
+            f'          set visited to visited + 1\n'
+            f'          my checkBtn(b, "toolbar", targetLabel, a reference to matchCount, a reference to matchedBtn, a reference to matchedPath, a reference to matchedRole, a reference to matchedEn)\n'
+            f'        end repeat\n'
+            f'      end try\n'
+            f'      try\n'
+            f'        repeat with tg in (every group of t)\n'
+            f'          if visited >= maxVisits then exit repeat\n'
+            f'          try\n'
+            f'            repeat with b in (every button of tg)\n'
+            f'              if visited >= maxVisits then exit repeat\n'
+            f'              set visited to visited + 1\n'
+            f'              my checkBtn(b, "toolbar_group", targetLabel, a reference to matchCount, a reference to matchedBtn, a reference to matchedPath, a reference to matchedRole, a reference to matchedEn)\n'
+            f'            end repeat\n'
+            f'          end try\n'
+            f'        end repeat\n'
+            f'      end try\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  try\n'
+            f'    repeat with g in (every group of w)\n'
+            f'      if visited >= maxVisits then exit repeat\n'
+            f'      try\n'
+            f'        repeat with b in (every button of g)\n'
+            f'          if visited >= maxVisits then exit repeat\n'
+            f'          set visited to visited + 1\n'
+            f'          my checkBtn(b, "window_group", targetLabel, a reference to matchCount, a reference to matchedBtn, a reference to matchedPath, a reference to matchedRole, a reference to matchedEn)\n'
+            f'        end repeat\n'
+            f'      end try\n'
+            f'    end repeat\n'
+            f'  end try\n'
+            f'  if matchCount = 0 then return "NOT_FOUND"\n'
+            f'  if matchCount > 1 then return "AMBIGUOUS" & (ASCII character 9) & (matchCount as text)\n'
+            f'  if matchedEn is "false" then return "DISABLED" & (ASCII character 9) & matchedPath\n'
+            f'  if {do_click} then\n'
+            f'    click matchedBtn\n'
+            f'    return "CLICKED" & (ASCII character 9) & matchedPath & (ASCII character 9) & matchedRole & (ASCII character 9) & matchedEn\n'
+            f'  end if\n'
+            f'  return "DRY_RUN" & (ASCII character 9) & matchedPath & (ASCII character 9) & matchedRole & (ASCII character 9) & matchedEn\n'
+            f'end tell'
+        )
+
+    def click_ui_element(
+        self,
+        label: str,
+        app_name: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Resolves and clicks a unique enabled button across window/toolbar/group containers."""
         clean_label = (label or "").strip()
         if not clean_label:
             return {"ok": False, "error": "missing_label"}
+        if clean_label.lower() in self._WINDOW_CHROME_LABELS:
+            return {"ok": False, "error": "window_chrome_blocked"}
         target = (app_name or "").strip() or self.get_frontmost_app()
         if not target:
             return {"ok": False, "error": "no_frontmost_app"}
 
         safe_app = target.replace("\\", "\\\\").replace('"', '\\"')
         safe_label = clean_label.replace("\\", "\\\\").replace('"', '\\"')
-        script = (
-            f'tell application "System Events" to tell process "{safe_app}"\n'
-            f'  click button "{safe_label}" of front window\n'
-            f'end tell'
-        )
+        script = self._build_bounded_ax_click_script(safe_app, safe_label, max_visits=120, dry_run=dry_run)
         try:
             result = subprocess.run(
                 ["osascript", "-e", script],
@@ -301,7 +925,34 @@ class MacOSAdapter(PlatformAdapter):
                     "message": "Grant Accessibility permission to MAX in System Settings > Privacy & Security.",
                 }
             return {"ok": False, "error": "ui_click_failed", "message": (result.stderr or "").strip()[:160]}
-        return {"ok": True, "app": target, "clicked": clean_label}
+
+        out_line = (result.stdout or "").strip()
+        parts = out_line.split("\t")
+        status_tag = parts[0] if parts else ""
+        if status_tag in ("NOT_FOUND", "NO_WINDOW"):
+            return {"ok": False, "error": "target_not_found", "app": target, "label": clean_label}
+        if status_tag == "AMBIGUOUS":
+            return {"ok": False, "error": "ambiguous_target", "app": target, "label": clean_label}
+        if status_tag == "DISABLED":
+            return {"ok": False, "error": "target_disabled", "app": target, "label": clean_label, "path": parts[1] if len(parts) > 1 else None}
+        if status_tag == "DRY_RUN":
+            return {
+                "ok": True,
+                "dry_run": True,
+                "app": target,
+                "label": clean_label,
+                "path": parts[1] if len(parts) > 1 else None,
+                "role": parts[2] if len(parts) > 2 else "AXButton",
+                "enabled": (parts[3].lower() != "false") if len(parts) > 3 else True,
+            }
+        if status_tag == "CLICKED" or out_line == "":
+            res: Dict[str, Any] = {"ok": True, "app": target, "clicked": clean_label}
+            if len(parts) > 1:
+                res["path"] = parts[1]
+            if len(parts) > 2:
+                res["role"] = parts[2]
+            return res
+        return {"ok": False, "error": "ui_click_failed", "message": f"Unexpected AX response: {out_line[:80]}"}
 
     def click_ui_element_verified(
         self,

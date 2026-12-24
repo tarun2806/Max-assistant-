@@ -236,6 +236,19 @@ def build_default_tool_registry(controller=None, memory_store=None) -> ToolRegis
         timeout_s=10.0,
         handler=_handle_ui_click_verified,
     ))
+    reg.register(ToolSpec(
+        tool_id="ui.focus_verified",
+        description="Focus a unique enabled Accessibility AXTextField with read-back verification (no typing).",
+        input_schema={"label": str},
+        optional_fields={"app_name": str, "role": str, "discovered_at": float, "max_age_s": float},
+        output_schema={"verified": "bool", "focused": "str"},
+        risk_level=RiskLevel.HIGH,
+        requires_approval=True,
+        reversible=True,
+        idempotent=False,
+        timeout_s=10.0,
+        handler=_handle_ui_focus_verified,
+    ))
     return reg
 
 
@@ -359,5 +372,50 @@ def _handle_ui_click_verified(params: Dict[str, Any]) -> Dict[str, Any]:
             "app": res.get("app"),
             "state_changed": res.get("state_changed"),
             "candidates": res.get("candidates"),
+        },
+    }
+
+
+def _handle_ui_focus_verified(params: Dict[str, Any]) -> Dict[str, Any]:
+    from core.platform.macos import MacOSAdapter
+    from core.vision.engine import is_target_stale
+
+    role = str(params.get("role", "AXTextField"))
+    if role != "AXTextField":
+        return {
+            "ok": False,
+            "message": f"Role '{role}' is not supported for text-field focus.",
+            "error": "unsupported_role",
+            "data": {"verified": False},
+        }
+
+    discovered_at = params.get("discovered_at")
+    if discovered_at is not None:
+        max_age_s = float(params.get("max_age_s", 5.0))
+        if is_target_stale(float(discovered_at), max_age_s=max_age_s):
+            return {
+                "ok": False,
+                "message": "Target is stale; re-inspect the UI before focusing.",
+                "error": "stale_target",
+                "data": {"verified": False},
+            }
+
+    res = MacOSAdapter().focus_ui_text_field_verified(
+        params["label"],
+        app_name=params.get("app_name"),
+        role=role,
+        dry_run=False,
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "message": "Focus verified." if res.get("verified") else (res.get("message") or res.get("error") or "Focus failed."),
+        "error": res.get("error"),
+        "status": res.get("status"),
+        "data": {
+            "verified": bool(res.get("verified")),
+            "focused": res.get("focused"),
+            "role": res.get("role"),
+            "app": res.get("app"),
+            "path": res.get("path"),
         },
     }

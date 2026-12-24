@@ -840,5 +840,81 @@ def test_phase8b_inspect_to_click_data_flow_binding_and_failures(tmp_path, monke
     assert clicks["n"] == 1
 
 
+def test_phase9g7_focus_verified_tool_guards_and_approval(tmp_path, monkeypatch):
+    import subprocess
+    import time
+    from core.platform.macos import MacOSAdapter
+    from core.tasks.registry import build_default_tool_registry
+
+    reg = build_default_tool_registry(controller=MagicMock())
+    spec = reg.get("ui.focus_verified")
+    assert spec is not None and spec.risk_level == RiskLevel.HIGH and spec.requires_approval is True and spec.idempotent is False
+
+    store = TaskStore(tmp_path / "tasks_p9g7.db")
+    pm = PermissionManager()
+    engine = AutonomousTaskEngine(registry=reg, store=store, perm_mgr=pm)
+
+    adapter = MacOSAdapter()
+    # Wrong role rejected without osascript
+    assert adapter.focus_ui_text_field_verified("Search", app_name="Finder", role="AXButton")["error"] == "unsupported_role"
+
+    # Focus read-back verified -> ok=True, verified=True; mismatch -> uncertain_outcome; unsupported -> focus_unsupported
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "FOCUSED\ttoolbar_group\tAXTextField\tmissing value\tsearch text field", ""))
+    ok_f = adapter.focus_ui_text_field_verified("search text field", app_name="Finder")
+    assert ok_f["ok"] is True and ok_f["verified"] is True and ok_f["path"] == "toolbar_group"
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "FOCUSED\ttoolbar_group\tAXButton\tShare\t", ""))
+    mm = adapter.focus_ui_text_field_verified("search text field", app_name="Finder")
+    assert mm["ok"] is False and mm["verified"] is False and mm["error"] == "focus_verification_mismatch"
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "FOCUS_UNSUPPORTED\ttoolbar_group", ""))
+    assert adapter.focus_ui_text_field_verified("search text field", app_name="Finder")["error"] == "focus_unsupported"
+
+    # Task engine approval, cross-session block, parameter tamper block, stale rejection, and single focus call
+    focus_calls = {"n": 0}
+    monkeypatch.setattr(
+        MacOSAdapter,
+        "focus_ui_text_field_verified",
+        lambda self, label, **kw: (focus_calls.__setitem__("n", focus_calls["n"] + 1) or {"ok": True, "verified": True, "focused": label, "role": "AXTextField", "app": kw.get("app_name"), "path": "toolbar_group"}),
+    )
+
+    rec = engine.plan_request(
+        "focus search",
+        session_id="s9g7",
+        explicit_steps=[{
+            "step_id": "s1",
+            "tool_id": "ui.focus_verified",
+            "params": {"label": "search text field", "app_name": "Finder", "role": "AXTextField", "discovered_at": time.monotonic(), "max_age_s": 30.0},
+        }],
+    )
+    paused = engine.run_task(rec.task_id, session_id="s9g7")
+    assert paused.status == TaskStatus.AWAITING_APPROVAL and focus_calls["n"] == 0
+    assert engine.get_task(rec.task_id, session_id="other") is None
+
+    tok = paused.steps[0].approval_token
+    done = engine.approve_step(rec.task_id, tok, session_id="s9g7")
+    assert done.status == TaskStatus.COMPLETED and done.steps[0].result["data"]["verified"] is True
+    assert focus_calls["n"] == 1
+    # Replay does not re-execute
+    engine.approve_step(rec.task_id, tok, session_id="s9g7")
+    assert focus_calls["n"] == 1
+
+    # Stale target rejected before adapter call
+    r_stale = engine.plan_request(
+        "stale focus",
+        session_id="s9g7",
+        explicit_steps=[{
+            "step_id": "s1",
+            "tool_id": "ui.focus_verified",
+            "params": {"label": "search text field", "app_name": "Finder", "role": "AXTextField", "discovered_at": time.monotonic() - 30.0, "max_age_s": 5.0},
+        }],
+    )
+    p_stale = engine.run_task(r_stale.task_id, session_id="s9g7")
+    d_stale = engine.approve_step(r_stale.task_id, p_stale.steps[0].approval_token, session_id="s9g7")
+    assert d_stale.status == TaskStatus.FAILED and d_stale.steps[0].result["error"] == "stale_target"
+    assert focus_calls["n"] == 1
+
+
+
 
 
