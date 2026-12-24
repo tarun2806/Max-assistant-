@@ -62,6 +62,25 @@ def _plan_clause(clause: str, idx: int) -> Optional[TaskStep]:
     low = text.lower()
     step_id = f"s{idx}"
 
+    # Specific desktop workflow clauses (checked before generic file/app patterns)
+    m = re.match(r"^(?:verify|confirm|check)\s+(?:that\s+)?(?:app(?:lication)?\s+)?(.+?)\s+is\s+running$", low)
+    if m:
+        return TaskStep(step_id=step_id, tool_id="app.verify_running", params={"app_name": text[m.start(1):m.end(1)].strip()}, description=text, expected_keys=["running"])
+
+    m = re.match(r"^(?:inspect|list|show)\s+(?:the\s+)?(?:accessible\s+)?(?:ui|controls|buttons|elements)(?:\s+(?:in|of|for)\s+(.+))?$", low)
+    if m:
+        app_target = text[m.start(1):m.end(1)].strip() if m.group(1) else ""
+        params = {"app_name": app_target} if app_target else {}
+        return TaskStep(step_id=step_id, tool_id="ui.inspect_elements", params=params, description=text, expected_keys=["elements"])
+
+    m = re.match(r"^click\s+(?:the\s+)?(?:button\s+)?[\"']?([^\"']+?)[\"']?(?:\s+in\s+(.+))?$", low)
+    if m:
+        lbl = text[m.start(1):m.end(1)].strip()
+        params = {"label": lbl}
+        if m.group(2):
+            params["app_name"] = text[m.start(2):m.end(2)].strip()
+        return TaskStep(step_id=step_id, tool_id="ui.click_verified", params=params, description=text, max_retries=0, expected_keys=["verified"])
+
     m = re.match(r"^(?:list|show)\s+(?:files\s+in\s+|dir\s+|directory\s+)?(.+)$", low)
     if m:
         return TaskStep(step_id=step_id, tool_id="fs.list_dir", params={"path": text[m.start(1):].strip()}, description=text)
@@ -89,6 +108,12 @@ def _plan_clause(clause: str, idx: int) -> Optional[TaskStep]:
     m = re.match(r"^(?:fetch|scrape)\s+(https?://\S+)$", low)
     if m:
         return TaskStep(step_id=step_id, tool_id="browser.scrape_pinned", params={"url": text[m.start(1):].strip()}, description=text)
+
+    if re.match(r"^(?:check|show|explain|get)?\s*(?:the\s+|my\s+)?system\s+(?:status|overview|health)$", low):
+        return TaskStep(step_id=step_id, tool_id="system.overview", params={}, description=text)
+
+    if re.match(r"^(?:check|show|get|what\s+is)?\s*(?:the\s+|my\s+)?(?:active|frontmost|current)\s+app(?:lication)?$", low):
+        return TaskStep(step_id=step_id, tool_id="system.active_app", params={}, description=text)
 
     return None
 
@@ -118,6 +143,7 @@ class AutonomousTaskEngine:
         self._lock = threading.Lock()
         self._active: Dict[str, TaskRecord] = {}
         self._cancelled: set = set()
+        self._running_tasks: set = set()
         self._cancel_events: Dict[str, threading.Event] = {}
         self._active_workers: Dict[str, threading.Thread] = {}
         self._pending_tokens: Dict[Tuple[str, str], str] = {}  # (task_id, step_id) -> token
@@ -352,6 +378,21 @@ class AutonomousTaskEngine:
             raise KeyError(f"Task '{task_id}' not found.")
         if rec.status in (TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.NEEDS_CLARIFICATION):
             return rec
+        with self._lock:
+            if task_id in self._running_tasks:
+                return rec
+            worker = self._active_workers.get(task_id)
+            if worker is not None and worker.is_alive():
+                return rec
+            self._running_tasks.add(task_id)
+
+        try:
+            return self._run_task_body(rec, task_id, confirmation_token=confirmation_token)
+        finally:
+            with self._lock:
+                self._running_tasks.discard(task_id)
+
+    def _run_task_body(self, rec: TaskRecord, task_id: str, confirmation_token: Optional[str] = None) -> TaskRecord:
 
         ordered = _topological_sort(rec.steps)
         by_id = {s.step_id: s for s in ordered}
@@ -385,6 +426,44 @@ class AutonomousTaskEngine:
                 if cond_step is None or ((cond_step.status == StepStatus.COMPLETED) != want_ok):
                     step.status = StepStatus.SKIPPED
                     continue
+
+            # Propagate inspect -> click target identity & discovery timestamp BEFORE validation/approval
+            if step.status == StepStatus.PENDING and step.tool_id == "ui.click_verified":
+                inspect_dep = next(
+                    (
+                        by_id[d]
+                        for d in reversed(step.depends_on)
+                        if by_id[d].tool_id == "ui.inspect_elements" and by_id[d].status == StepStatus.COMPLETED
+                    ),
+                    None,
+                )
+                if inspect_dep is not None:
+                    idata = (inspect_dep.result or {}).get("data") or {}
+                    elements = list(idata.get("elements") or [])
+                    needle = str(step.params.get("label", "")).strip().lower()
+                    exact = [el for el in elements if el.lower() == needle]
+                    matches = exact if exact else [el for el in elements if needle and needle in el.lower()]
+                    if not matches:
+                        err_msg = "target_not_found"
+                        step.status = StepStatus.FAILED
+                        step.error = err_msg
+                        rec.status = TaskStatus.FAILED
+                        rec.error = err_msg
+                        rec.final_summary = f"Control '{step.params.get('label', '')}' was not found during UI inspection."
+                        break
+                    if len(matches) > 1:
+                        err_msg = "ambiguous_target"
+                        step.status = StepStatus.FAILED
+                        step.error = err_msg
+                        rec.status = TaskStatus.FAILED
+                        rec.error = err_msg
+                        rec.final_summary = f"Ambiguous control '{step.params.get('label', '')}': matches {', '.join(matches[:5])}. Please clarify."
+                        break
+                    step.params["label"] = matches[0]
+                    if not step.params.get("app_name") and idata.get("app"):
+                        step.params["app_name"] = idata["app"]
+                    if step.params.get("discovered_at") is None and idata.get("discovered_at") is not None:
+                        step.params["discovered_at"] = float(idata["discovered_at"])
 
             # Schema validation
             valid, err_msg = self.registry.validate_params(step.tool_id, step.params)

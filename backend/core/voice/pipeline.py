@@ -251,6 +251,7 @@ class AudioPipelineWorker:
 
                 frame = self._stream.read(self.chunk_frames, exception_on_overflow=False)
                 if not frame:
+                    time.sleep(0.02)
                     continue
 
                 if not recording:

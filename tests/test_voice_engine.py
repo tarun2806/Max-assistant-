@@ -568,4 +568,103 @@ def test_audio_pipeline_llm_stt_coordination_and_thermal_pause():
     assert worker_fail.stop() is True
 
 
+def test_wake_word_supports_hey_max_and_hi_max():
+    from core.voice.wake_word import VoskWakeWordEngine
+
+    eng = VoskWakeWordEngine.__new__(VoskWakeWordEngine)
+    eng.phrase = "hey max"
+    eng.phrases = ("hey max", "hi max")
+    assert eng._matches_phrase("hey max") is True
+    assert eng._matches_phrase("hi max") is True
+    assert eng._matches_phrase("please hi max open chrome") is True
+    assert eng._matches_phrase("hello world") is False
+
+
+def test_voice_confirmation_strict_binding_and_expiration():
+    from core.permissions import PermissionAction, PermissionManager, RiskLevel
+    from core.voice.session import parse_voice_confirmation, resolve_voice_confirmation
+
+    # Bare "yes"/"ok"/"sure" must NEVER approve sensitive actions
+    assert parse_voice_confirmation("yes") is None
+    assert parse_voice_confirmation("ok") is None
+    assert parse_voice_confirmation("sure") is None
+    assert parse_voice_confirmation("Yes, confirm.") == "confirm"
+    assert parse_voice_confirmation("No, cancel!") == "cancel"
+
+    pm = PermissionManager()
+    action = PermissionAction(
+        tool_id="fs",
+        action="delete_file",
+        risk_level=RiskLevel.CRITICAL,
+        target="/tmp/demo.txt",
+        requires_confirmation=True,
+        session_id="s1",
+    )
+    res = pm.check(action)
+    token = res.confirmation_token
+    assert token
+
+    # Ambiguous phrase rejected
+    dec, _ = resolve_voice_confirmation("yes", token, permission_mgr=pm, session_id="s1")
+    assert dec == "ambiguous"
+
+    # Explicit confirmation matches exact pending token
+    dec, _ = resolve_voice_confirmation("Yes, confirm.", token, permission_mgr=pm, session_id="s1")
+    assert dec == "confirmed"
+
+    # Explicit cancel revokes token; subsequent attempt reports expired
+    dec, _ = resolve_voice_confirmation("No, cancel.", token, permission_mgr=pm, session_id="s1")
+    assert dec == "cancelled"
+    dec, _ = resolve_voice_confirmation("Yes, confirm.", token, permission_mgr=pm, session_id="s1")
+    assert dec == "expired"
+
+
+def test_macos_accessibility_chrome_tabs_and_screenshot_validation(monkeypatch, tmp_path):
+    import subprocess
+    from agents.command_agent import CommandAgent
+    from core.platform.macos import MacOSAdapter
+
+    adapter = MacOSAdapter()
+
+    # 1. Accessibility permission denial reported honestly
+    def _deny(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 1, "", "osascript is not allowed assistive access. (-1719)")
+
+    monkeypatch.setattr(subprocess, "run", _deny)
+    res = adapter.list_ui_elements(app_name="Finder")
+    assert res["ok"] is False and res["error"] == "accessibility_permission_denied"
+    click_deny = adapter.click_ui_element("OK", app_name="Finder")
+    assert click_deny["ok"] is False and click_deny["error"] == "accessibility_permission_denied"
+
+    # 2. Successful UI listing & click
+    def _ok_ui(cmd, **kwargs):
+        if "collectButtons" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 0, "Back||Forward||Reload", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _ok_ui)
+    listed = adapter.list_ui_elements(app_name="Google Chrome")
+    assert listed["ok"] is True and listed["elements"] == ["Back", "Forward", "Reload"]
+    clicked = adapter.click_ui_element("Reload", app_name="Google Chrome")
+    assert clicked["ok"] is True and clicked["clicked"] == "Reload"
+
+    # 3. Chrome tab action reports success via safe osascript (shell=False)
+    calls = []
+    def _ok_chrome(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("shell")))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _ok_chrome)
+    msg = CommandAgent._chrome_tab_action("new")
+    assert "new tab" in msg.lower()
+    assert calls[0][1] is False
+
+    # 4. Screenshot verification rejects missing/empty output file
+    shot = tmp_path / "shot.png"
+    with pytest.raises(RuntimeError, match="not created or is empty"):
+        adapter.capture_screenshot(str(shot))
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    assert adapter.capture_screenshot(str(shot)) == str(shot)
+
+
 

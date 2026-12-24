@@ -305,3 +305,40 @@ def test_scraper_all_entry_points_never_invoke_network(url, monkeypatch):
     assert net_calls == []
     _, payload = mock_bus.emit.call_args[0]
     assert payload.get("error") == "ssrf_blocked"
+
+
+@pytest.mark.asyncio
+async def test_phase5_lifespan_registers_llm_and_recorder_cleanup(monkeypatch):
+    import sys
+    import types
+
+    events = []
+
+    fake_llm_mgr = types.SimpleNamespace(unload=lambda: events.append("llm_unload"))
+    fake_recorder = types.SimpleNamespace(cleanup=lambda: events.append("recorder_cleanup"))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "core.llm_engine.model_manager",
+        types.SimpleNamespace(get_local_model_manager=lambda: fake_llm_mgr),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "core.vision.engine",
+        types.SimpleNamespace(
+            get_screen_recorder=lambda: fake_recorder,
+            clear_all_ocr_caches=lambda: events.append("ocr_cache_clear"),
+        ),
+    )
+    monkeypatch.setattr(max_main.lifecycle, "start_boot", lambda fn: None)
+    monkeypatch.setattr(max_main.lifecycle, "shutdown_sync", lambda *a, **kw: max_main.lifecycle.registry.cleanup_all())
+
+    async with max_main.lifespan(max_main.app):
+        assert max_main.lifecycle.registry.has("local_model_manager")
+        assert max_main.lifecycle.registry.has("screen_recorder")
+        assert max_main.lifecycle.registry.has("vision_ocr_cache")
+
+    assert "llm_unload" in events
+    assert "recorder_cleanup" in events
+    assert "ocr_cache_clear" in events
+

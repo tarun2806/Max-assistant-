@@ -1,8 +1,9 @@
 import logging
+import re
 import threading
 import time
 from enum import Enum
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Set, Tuple
 
 from core.agent_bus import AgentBus
 from core.conversation_context import conversation_context
@@ -39,6 +40,64 @@ VALID_VOICE_TRANSITIONS: Dict[VoiceState, Set[VoiceState]] = {
 
 class InvalidVoiceTransitionError(RuntimeError):
     """Raised when an invalid voice state transition is attempted."""
+
+
+_CONFIRM_PHRASE_RE = re.compile(
+    r"^\s*(?:yes[,\s]+confirm|confirm\s+(?:it|action|that)|approve\s+(?:it|action|that))\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+_CANCEL_PHRASE_RE = re.compile(
+    r"^\s*(?:no[,\s]+cancel|cancel(?:\s+(?:it|action|that))?|deny(?:\s+(?:it|action|that))?|stop\s+it)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_voice_confirmation(text: str) -> Optional[str]:
+    """
+    Strictly parses explicit spoken confirmation/cancellation phrases.
+    Never treats a bare 'yes', 'ok', or 'sure' as approval for a sensitive action.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    if _CONFIRM_PHRASE_RE.match(text):
+        return "confirm"
+    if _CANCEL_PHRASE_RE.match(text):
+        return "cancel"
+    return None
+
+
+def resolve_voice_confirmation(
+    text: str,
+    pending_token: Optional[str],
+    permission_mgr=None,
+    session_id: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
+    """
+    Matches an explicit spoken confirmation/cancellation against a specific
+    pending PermissionManager token. Returns (decision, message).
+    """
+    if not pending_token:
+        return "no_pending", "There is no pending action awaiting confirmation."
+
+    parsed = parse_voice_confirmation(text)
+    if parsed is None:
+        return "ambiguous", "Please say 'Yes, confirm' to approve or 'No, cancel' to cancel."
+
+    from core.permissions import permission_manager as default_pm
+    pm = permission_mgr or default_pm
+    with pm._lock:
+        pm._purge_expired_locked()
+        entry = pm._pending_confirmations.get(pending_token)
+        if entry is None:
+            return "expired", "That pending approval has expired or is no longer valid."
+        if session_id is not None and entry[3] != session_id:
+            return "expired", "That pending approval does not belong to this session."
+
+    if parsed == "cancel":
+        pm.revoke_confirmation(pending_token)
+        return "cancelled", "Action cancelled."
+
+    return "confirmed", "Voice confirmation accepted for the pending action."
 
 
 class VoiceSessionController:

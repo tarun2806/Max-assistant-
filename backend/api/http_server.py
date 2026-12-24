@@ -450,6 +450,58 @@ async def vision_screenshot():
     return {"status": "ok", "path": out_path}
 
 
+@app.get("/vision/recording/status", dependencies=[Depends(verify_token)])
+async def vision_recording_status():
+    from core.vision.engine import get_screen_recorder
+    return get_screen_recorder().status()
+
+
+@app.post("/vision/recording/start", dependencies=[Depends(verify_token)])
+async def vision_recording_start(request: Request, max_seconds: int = 300):
+    """Explicit user-triggered screen recording gated by PermissionManager."""
+    from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+    from core.vision.engine import get_screen_recorder
+
+    owner = request.headers.get("X-MAX-Session") or None
+    perm = permission_manager.check(PermissionAction(
+        tool_id="vision",
+        action="record_screen",
+        risk_level=RiskLevel.MEDIUM,
+        target="screen",
+        session_id=owner or "",
+    ))
+    if perm.decision != PermissionDecision.ALLOW:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=perm.reason)
+
+    res = get_screen_recorder().start(max_seconds=max_seconds, owner_session=owner)
+    if not res.get("ok"):
+        code = status.HTTP_409_CONFLICT if res.get("error") == "already_recording" else status.HTTP_503_SERVICE_UNAVAILABLE
+        raise HTTPException(status_code=code, detail=res.get("message") or res.get("error"))
+    return res
+
+
+@app.post("/vision/recording/stop", dependencies=[Depends(verify_token)])
+async def vision_recording_stop(request: Request):
+    from core.vision.engine import get_screen_recorder
+    owner = request.headers.get("X-MAX-Session") or None
+    res = get_screen_recorder().stop(owner_session=owner)
+    if res.get("error") == "forbidden_session":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=res.get("message"))
+    if not res.get("ok") and res.get("error") == "not_recording":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No active screen recording.")
+    return res
+
+
+@app.post("/vision/recording/cancel", dependencies=[Depends(verify_token)])
+async def vision_recording_cancel(request: Request):
+    from core.vision.engine import get_screen_recorder
+    owner = request.headers.get("X-MAX-Session") or None
+    res = get_screen_recorder().cancel(owner_session=owner)
+    if res.get("error") == "forbidden_session":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=res.get("message"))
+    return res
+
+
 # --- Computer Control API (Phase 6B) ---
 
 _control_state_lock = threading.Lock()
@@ -953,7 +1005,7 @@ async def tasks_create(req: TaskCreateRequest):
 async def tasks_get(task_id: str, session_id: Optional[str] = Query(default=None)):
     from core.tasks import get_task_engine
 
-    sid = session_id.strip() if session_id else None
+    sid = (session_id or "").strip()
     rec = get_task_engine().get_task(task_id, session_id=sid)
     if rec is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
@@ -976,7 +1028,8 @@ async def tasks_approve(task_id: str, req: TaskApproveRequest):
 async def tasks_cancel(task_id: str, req: Optional[TaskCancelRequest] = None):
     from core.tasks import get_task_engine
 
-    sid = req.session_id.strip() if (req and req.session_id) else None
+    sid = (req.session_id if req else None) or ""
+    sid = sid.strip()
     rec = get_task_engine().cancel_task(task_id, session_id=sid)
     if rec is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")

@@ -22,6 +22,7 @@ from core.llm_orchestrator import LLMOrchestrator
 from core.orchestrator import Orchestrator
 
 # Global Nervous System
+logger = logging.getLogger("MAIN")
 orchestrator = Orchestrator()
 
 
@@ -509,6 +510,31 @@ async def lifespan(app: FastAPI):
         api.http_server.server_loop = asyncio.get_event_loop()
 
     lifecycle.reset()
+
+    def _unload_local_llm():
+        try:
+            from core.llm_engine.model_manager import get_local_model_manager
+            get_local_model_manager().unload()
+        except Exception:
+            pass
+
+    def _cleanup_screen_recorder():
+        try:
+            from core.vision.engine import get_screen_recorder
+            get_screen_recorder().cleanup()
+        except Exception:
+            pass
+
+    def _clear_ocr_caches():
+        try:
+            from core.vision.engine import clear_all_ocr_caches
+            clear_all_ocr_caches()
+        except Exception:
+            pass
+
+    lifecycle.registry.register("local_model_manager", object(), cleanup=_unload_local_llm, owner="kernel")
+    lifecycle.registry.register("screen_recorder", object(), cleanup=_cleanup_screen_recorder, owner="kernel")
+    lifecycle.registry.register("vision_ocr_cache", object(), cleanup=_clear_ocr_caches, owner="kernel")
     lifecycle.start_boot(initialize_swarm)
 
     yield
@@ -530,7 +556,6 @@ if __name__ == "__main__":
     settings = load_settings()
     settings.validate(require_auth=True)
 
-    logger = logging.getLogger("MAIN")
     logger.info(
         "MAX OS API Gateway launching on %s:%s (%s)",
         settings.host,

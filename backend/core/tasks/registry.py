@@ -200,6 +200,42 @@ def build_default_tool_registry(controller=None, memory_store=None) -> ToolRegis
         idempotent=True,
         handler=_handle_system_active_app,
     ))
+    reg.register(ToolSpec(
+        tool_id="app.verify_running",
+        description="Verify via macOS System Events that an application process is running.",
+        input_schema={"app_name": str},
+        output_schema={"running": "bool", "app": "str"},
+        risk_level=RiskLevel.READ_ONLY,
+        requires_approval=False,
+        reversible=True,
+        idempotent=True,
+        handler=_handle_app_verify_running,
+    ))
+    reg.register(ToolSpec(
+        tool_id="ui.inspect_elements",
+        description="List accessible UI button labels for the frontmost or named macOS app.",
+        input_schema={},
+        optional_fields={"app_name": str, "max_items": int},
+        output_schema={"elements": "list[str]", "app": "str"},
+        risk_level=RiskLevel.READ_ONLY,
+        requires_approval=False,
+        reversible=True,
+        idempotent=True,
+        handler=_handle_ui_inspect_elements,
+    ))
+    reg.register(ToolSpec(
+        tool_id="ui.click_verified",
+        description="Click a unique Accessibility UI button with stale-target check and post-action verification.",
+        input_schema={"label": str},
+        optional_fields={"app_name": str, "discovered_at": float, "max_age_s": float},
+        output_schema={"verified": "bool", "clicked": "str"},
+        risk_level=RiskLevel.HIGH,
+        requires_approval=True,
+        reversible=False,
+        idempotent=False,
+        timeout_s=10.0,
+        handler=_handle_ui_click_verified,
+    ))
     return reg
 
 
@@ -260,3 +296,68 @@ def _handle_system_active_app(_params: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": snap.available, "message": "Active application retrieved." if snap.available else (snap.error or "Unavailable"), "data": {"frontmost": snap.frontmost.to_dict() if snap.frontmost else None, "timestamp": snap.timestamp}}
     except Exception as exc:
         return {"ok": False, "message": f"Active app unavailable: {type(exc).__name__}", "error": "system_unavailable"}
+
+
+def _handle_app_verify_running(params: Dict[str, Any]) -> Dict[str, Any]:
+    from core.platform.macos import MacOSAdapter
+
+    res = MacOSAdapter().verify_app_running(params["app_name"])
+    return {
+        "ok": bool(res.get("ok")),
+        "message": f"{res.get('app')} is running." if res.get("running") else f"{res.get('app')} not verified running.",
+        "data": {"app": res.get("app"), "running": bool(res.get("running"))},
+        "error": res.get("error"),
+    }
+
+
+def _handle_ui_inspect_elements(params: Dict[str, Any]) -> Dict[str, Any]:
+    import time
+    from core.platform.macos import MacOSAdapter
+
+    res = MacOSAdapter().list_ui_elements(app_name=params.get("app_name"), max_items=int(params.get("max_items", 25)))
+    return {
+        "ok": bool(res.get("ok")),
+        "message": res.get("message") or f"Found {len(res.get('elements') or [])} element(s).",
+        "data": {
+            "app": res.get("app"),
+            "elements": list(res.get("elements") or []),
+            "discovered_at": time.monotonic(),
+        },
+        "error": res.get("error"),
+    }
+
+
+def _handle_ui_click_verified(params: Dict[str, Any]) -> Dict[str, Any]:
+    from core.platform.macos import MacOSAdapter
+    from core.vision.engine import is_target_stale
+
+    discovered_at = params.get("discovered_at")
+    if discovered_at is not None:
+        max_age_s = float(params.get("max_age_s", 5.0))
+        if is_target_stale(float(discovered_at), max_age_s=max_age_s):
+            return {
+                "ok": False,
+                "message": "Target is stale; re-inspect the UI before clicking.",
+                "error": "stale_target",
+                "data": {"verified": False},
+            }
+
+    res = MacOSAdapter().click_ui_element_verified(
+        params["label"],
+        app_name=params.get("app_name"),
+        verify_change=True,
+        deadline_s=1.5,
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "message": res.get("message") or ("Click verified." if res.get("verified") else "Click failed or unverified."),
+        "error": res.get("error"),
+        "status": res.get("status"),
+        "data": {
+            "verified": bool(res.get("verified")),
+            "clicked": res.get("clicked"),
+            "app": res.get("app"),
+            "state_changed": res.get("state_changed"),
+            "candidates": res.get("candidates"),
+        },
+    }
