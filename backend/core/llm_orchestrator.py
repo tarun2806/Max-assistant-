@@ -59,7 +59,9 @@ class LLMOrchestrator:
             self.groq = groq_client if groq_client is not None else GroqClient(api_key=settings.groq_api_key)
             self.router.register(self.llama_cpp)
             self.router.register(self.ollama)
-            self.router.register(GroqProvider(client=self.groq))
+            # Strict offline-only: never register cloud providers in LOCAL_ONLY mode.
+            if self.llm_mode != LLMMode.LOCAL_ONLY:
+                self.router.register(GroqProvider(client=self.groq))
 
         logger.info("LLMOrchestrator online (mode=%s).", self.llm_mode.value)
 
@@ -180,7 +182,8 @@ class LLMOrchestrator:
             capability=ModelCapability.CLASSIFICATION,
             allow_fallback=True,
         )
-        if provider.info().name == "groq" and self.groq.is_configured():
-            return await self.groq.classify(text, skills_info)
+        classify_fn = getattr(provider, "classify", None)
+        if callable(classify_fn):
+            return await classify_fn(text, skills_info)
 
         return {"skill_name": "none", "intent": "none", "entities": {}, "parameters": {}, "confidence": 0.0}

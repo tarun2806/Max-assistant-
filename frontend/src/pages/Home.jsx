@@ -2,9 +2,10 @@ import React, { useState, useEffect, useRef, useCallback, memo, useContext } fro
 import axios from 'axios';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-    Terminal, Mic, Activity, Shield, Command, Zap, ArrowRight, Eye, Wifi, 
+    Terminal, Mic, Activity, Shield, Command, Zap, ArrowRight, Eye, Wifi,
     Video, VideoOff, LayoutDashboard, Users, BookOpen, Share2, Phone,
-    Cpu, Database, Layers, Hash, Radar, ChevronRight, Maximize2, Disc, Power, MicOff
+    Cpu, Database, Layers, Hash, Radar, ChevronRight, Maximize2, Disc, Power, MicOff,
+    Image as ImageIcon, Camera, X, Square, VolumeX, Volume2
 } from 'lucide-react';
 
 import AssistantOrb from '../components/AssistantOrb';
@@ -250,38 +251,94 @@ const Transcript = memo(({ messages, scrollRef, inputText, setInputText, execute
     </div>
 ));
 
-const CenterControls = memo(({ onStart, onMicToggle, onCamToggle, isMicActive, isCamActive }) => (
-    <div className="flex items-center justify-center gap-6 w-full pt-1">
-        <button 
+const CenterControls = memo(({
+    onStart, onMicToggle, onCamToggle, isMicActive, isCamActive,
+    onSelectImage, onScreenshot, visionLoading, hasPreview, onAnalyze, onClearImage,
+}) => (
+    <div className="flex items-center justify-center gap-2 px-3 py-2 rounded-full bg-white/[0.03] border border-white/10 backdrop-blur-md shadow-2xl">
+        <button
             onClick={onCamToggle}
-            className={`p-4 rounded-full border transition-colors duration-300 ${
-                isCamActive 
-                    ? 'bg-[#d4af37]/10 border-[#d4af37]/50 text-[#d4af37]' 
-                    : 'bg-white/5 border-white/10 text-white/20 hover:text-white/40'
+            aria-label={isCamActive ? 'Disable camera' : 'Enable camera'}
+            title={isCamActive ? 'Disable camera' : 'Enable camera'}
+            className={`p-3 rounded-full border transition-all duration-200 ${
+                isCamActive
+                    ? 'bg-[#d4af37]/15 border-[#d4af37]/50 text-[#d4af37]'
+                    : 'bg-transparent border-transparent text-white/50 hover:text-white hover:bg-white/5'
             }`}
         >
-            {isCamActive ? <Video size={18} /> : <VideoOff size={18} />}
+            {isCamActive ? <Video size={17} /> : <VideoOff size={17} />}
         </button>
 
-        <button 
-            onClick={onStart}
-            className="group relative px-10 py-3 bg-red-600/10 border border-red-600/30 rounded-full hover:bg-red-600/20 transition-all active:scale-95"
+        <label
+            aria-label="Upload image for local analysis"
+            title="Upload image"
+            className="p-3 rounded-full border border-transparent text-white/50 hover:text-white hover:bg-white/5 transition-all duration-200 cursor-pointer"
         >
-            <div className="flex items-center gap-3">
-                <Power size={18} className="text-red-500" />
-                <span className="text-xs font-black tracking-[0.2em] text-red-500 uppercase">END SESSION</span>
-            </div>
+            <ImageIcon size={17} />
+            <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="hidden"
+                onChange={(e) => onSelectImage(e.target.files?.[0] || null)}
+            />
+        </label>
+
+        <button
+            onClick={onScreenshot}
+            disabled={visionLoading}
+            aria-label="Capture screenshot"
+            title="Capture screenshot"
+            className="p-3 rounded-full border border-transparent text-white/50 hover:text-white hover:bg-white/5 transition-all duration-200 disabled:opacity-30"
+        >
+            <Camera size={17} />
         </button>
 
-        <button 
+        <div className="h-6 w-px bg-white/10 mx-1" />
+
+        <button
             onClick={onMicToggle}
-            className={`p-4 rounded-full border transition-colors duration-300 ${
-                isMicActive 
-                    ? 'bg-red-500 text-white border-red-500 animate-pulse' 
-                    : 'bg-white/5 border-white/10 text-white/20 hover:text-white/40'
+            aria-label={isMicActive ? 'Stop microphone' : 'Start microphone'}
+            title={isMicActive ? 'Stop listening' : 'Speak'}
+            className={`p-3.5 rounded-full border transition-all duration-200 ${
+                isMicActive
+                    ? 'bg-red-500 text-white border-red-400 shadow-[0_0_20px_rgba(239,68,68,0.45)] animate-pulse'
+                    : 'bg-[#d4af37]/15 border-[#d4af37]/40 text-[#d4af37] hover:bg-[#d4af37]/25'
             }`}
         >
             {isMicActive ? <Mic size={18} /> : <MicOff size={18} />}
+        </button>
+
+        <div className="h-6 w-px bg-white/10 mx-1" />
+
+        {hasPreview && (
+            <>
+                <button
+                    onClick={onAnalyze}
+                    disabled={visionLoading}
+                    aria-label="Analyze selected image"
+                    className="px-3 py-1.5 rounded-full bg-[#d4af37]/15 border border-[#d4af37]/40 text-[#d4af37] text-[10px] font-bold tracking-widest uppercase hover:bg-[#d4af37]/25 disabled:opacity-40"
+                >
+                    {visionLoading ? 'ANALYZING' : 'ANALYZE'}
+                </button>
+                <button
+                    onClick={onClearImage}
+                    aria-label="Clear selected image"
+                    title="Clear image"
+                    className="p-2 rounded-full text-white/40 hover:text-white hover:bg-white/5"
+                >
+                    <X size={14} />
+                </button>
+            </>
+        )}
+
+        <button
+            onClick={onStart}
+            aria-label="End and reset session"
+            title="End session"
+            className="flex items-center gap-2 px-4 py-2 rounded-full bg-red-500/10 border border-red-500/25 text-red-400 hover:bg-red-500/20 hover:text-red-300 transition-all active:scale-95"
+        >
+            <Power size={14} />
+            <span className="text-[10px] font-bold tracking-[0.18em] uppercase">End</span>
         </button>
     </div>
 ));
@@ -304,7 +361,7 @@ const Home = () => {
     const [editingMemoryText, setEditingMemoryText] = useState('');
     const [confirmDeleteId, setConfirmDeleteId] = useState(null);
     const {
-        tasks, activeTask, loading: tasksLoading, error: tasksError,
+        activeTask, loading: tasksLoading, error: tasksError,
         refreshTasks, createTask, approveTask, cancelTask,
     } = useTasks(API_BASE_URL);
     const [showTasks, setShowTasks] = useState(false);
@@ -570,101 +627,82 @@ const Home = () => {
                     <div className="flex-1 flex items-center justify-center min-h-0">
                         <AssistantOrb state={getOrbState()} audioLevel={audioLevel} size={340} />
                     </div>
-                    <div className="flex flex-col items-center gap-2.5 w-full max-w-xl shrink-0">
-                        <div className="flex flex-wrap items-center justify-center gap-2 text-[10px] tracking-widest uppercase">
-                            <span className="text-white/60 whitespace-nowrap mr-1">
-                                VOICE: {voiceState.available ? voiceState.state : 'UNAVAILABLE'}
-                                {voiceState.muted ? ' (MUTED)' : ''}
+                    <div className="flex flex-col items-center gap-3 w-full max-w-xl shrink-0">
+                        {/* Compact live voice status pill (only expands controls when active) */}
+                        <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-white/[0.03] border border-white/[0.07] text-[10px] tracking-widest uppercase">
+                            <span className={`w-1.5 h-1.5 rounded-full ${
+                                !voiceState.available ? 'bg-white/20' :
+                                (voiceState.state === 'LISTENING' || voiceState.state === 'RECORDING') ? 'bg-emerald-400 animate-pulse' :
+                                'bg-[#d4af37]/70'
+                            }`} />
+                            <span className="text-white/55 font-mono">
+                                {voiceState.available ? voiceState.state : 'VOICE OFFLINE'}
+                                {voiceState.muted ? ' · MUTED' : ''}
                             </span>
-                            <button
-                                onClick={startVoice}
-                                aria-label="Start voice listening"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                START
-                            </button>
-                            <button
-                                onClick={toggleMute}
-                                aria-label="Toggle voice mute"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                {voiceState.muted ? 'UNMUTE' : 'MUTE'}
-                            </button>
-                            <button
-                                onClick={interruptVoice}
-                                aria-label="Interrupt speech"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                INTERRUPT
-                            </button>
-                            <button
-                                onClick={stopVoice}
-                                aria-label="Stop voice session"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                STOP
-                            </button>
-                        </div>
-                        {voiceState.last_error && (
-                            <div className="text-[10px] text-amber-400/90">{voiceState.last_error}</div>
-                        )}
-                        <div className="flex items-center gap-2 text-[10px] tracking-widest uppercase">
-                            <label className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white cursor-pointer">
-                                IMAGE
-                                <input
-                                    type="file"
-                                    accept="image/jpeg,image/png,image/webp"
-                                    className="hidden"
-                                    onChange={(e) => selectFile(e.target.files?.[0] || null)}
-                                />
-                            </label>
-                            <button
-                                onClick={() => analyzeImage(inputText || 'Describe what you see.')}
-                                disabled={visionLoading || !previewUrl}
-                                aria-label="Analyze selected image"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white disabled:opacity-30"
-                            >
-                                {visionLoading ? 'ANALYZING' : 'ANALYZE'}
-                            </button>
-                            {previewUrl && (
+                            {voiceState.available && voiceState.state === 'IDLE' && (
                                 <button
-                                    onClick={clearSelection}
-                                    aria-label="Clear selected image"
-                                    className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
+                                    onClick={startVoice}
+                                    aria-label="Start wake-word listening"
+                                    className="ml-1 text-[#d4af37] hover:text-[#f0d168] font-bold"
                                 >
-                                    CLEAR
+                                    LISTEN
                                 </button>
                             )}
-                            <button
-                                onClick={captureScreenshot}
-                                disabled={visionLoading}
-                                aria-label="Capture screenshot"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white disabled:opacity-30"
-                            >
-                                SCREENSHOT
-                            </button>
+                            {voiceState.available && voiceState.state !== 'IDLE' && (
+                                <>
+                                    <button
+                                        onClick={toggleMute}
+                                        aria-label="Toggle voice mute"
+                                        className="ml-1 text-white/60 hover:text-white"
+                                        title={voiceState.muted ? 'Unmute' : 'Mute'}
+                                    >
+                                        {voiceState.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                                    </button>
+                                    <button
+                                        onClick={interruptVoice}
+                                        aria-label="Interrupt speech"
+                                        className="text-white/60 hover:text-white"
+                                    >
+                                        INT
+                                    </button>
+                                    <button
+                                        onClick={stopVoice}
+                                        aria-label="Stop voice session"
+                                        className="text-red-400/80 hover:text-red-300"
+                                        title="Stop voice"
+                                    >
+                                        <Square size={10} />
+                                    </button>
+                                </>
+                            )}
                         </div>
+                        {voiceState.last_error && (
+                            <div className="text-[10px] text-amber-400/85 max-w-sm text-center">{voiceState.last_error}</div>
+                        )}
                         {previewUrl && (
-                            <img src={previewUrl} alt="Selected visual input" className="h-12 rounded border border-white/15 object-cover" />
+                            <div className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl bg-white/[0.03] border border-white/10">
+                                <img src={previewUrl} alt="Selected visual input" className="h-10 w-10 rounded-lg border border-white/10 object-cover" />
+                                <span className="text-[10px] text-white/60 font-mono">Image ready for local OCR / analysis</span>
+                            </div>
                         )}
                         {visionError && (
                             <div className="text-[10px] text-amber-400/90 max-w-xs text-center">{visionError}</div>
                         )}
                         {visionResult && (visionResult.ocr_text || visionResult.description) && (
-                            <div className="text-[10px] text-white/70 max-w-xs truncate">
+                            <div className="text-[10px] text-white/75 max-w-md text-center truncate px-3 py-1 rounded-full bg-white/[0.03] border border-white/10">
                                 {visionResult.description || `OCR: ${visionResult.ocr_text}`}
                             </div>
                         )}
                         {controlState.state !== 'idle' && (
-                            <div className="flex items-center gap-2 text-[10px] tracking-widest uppercase">
-                                <span className="px-2 py-1 rounded border border-white/10 text-white/60">
+                            <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#d4af37]/10 border border-[#d4af37]/30 text-[10px] tracking-widest uppercase">
+                                <span className="text-[#d4af37]">
                                     CONTROL: {controlState.state.replace('_', ' ')}
                                 </span>
                                 {controlState.state === 'awaiting_approval' && (
                                     <button
                                         onClick={approvePending}
                                         aria-label="Approve pending action"
-                                        className="px-2 py-1 rounded border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10"
+                                        className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25"
                                     >
                                         APPROVE
                                     </button>
@@ -673,69 +711,13 @@ const Home = () => {
                                     <button
                                         onClick={cancelControl}
                                         aria-label="Cancel computer control action"
-                                        className="px-2 py-1 rounded border border-red-500/40 text-red-400 hover:bg-red-500/10"
+                                        className="px-2 py-0.5 rounded-full bg-red-500/15 border border-red-500/40 text-red-400 hover:bg-red-500/25"
                                     >
                                         CANCEL
                                     </button>
                                 )}
                             </div>
                         )}
-                        <div className="flex items-center gap-2 text-[10px] tracking-widest uppercase">
-                            <button
-                                onClick={() => {
-                                    const next = !showMemory;
-                                    setShowMemory(next);
-                                    if (next) refreshMemory(memoryQuery);
-                                }}
-                                aria-label="Toggle personal memory panel"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                MEMORY ({memoryStatus.count})
-                            </button>
-                            <button
-                                onClick={toggleMemory}
-                                aria-label="Toggle memory recording"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                {memoryStatus.enabled ? 'ON' : 'OFF'}
-                            </button>
-                            <button
-                                onClick={() => {
-                                    const next = !showTasks;
-                                    setShowTasks(next);
-                                    if (next) refreshTasks();
-                                }}
-                                aria-label="Toggle autonomous tasks panel"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                TASKS ({tasks.length})
-                            </button>
-                            <button
-                                onClick={() => {
-                                    const next = !showSystem;
-                                    setShowSystem(next);
-                                    if (next) {
-                                        refreshSystem(false);
-                                        refreshLocalLlm();
-                                    }
-                                }}
-                                aria-label="Toggle system intelligence panel"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                SYSTEM
-                            </button>
-                            <button
-                                onClick={() => {
-                                    const next = !showProactive;
-                                    setShowProactive(next);
-                                    if (next) refreshProactive();
-                                }}
-                                aria-label="Toggle proactive intelligence panel"
-                                className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
-                            >
-                                PROACTIVE
-                            </button>
-                        </div>
                         {showProactive && (
                             <div className="w-80 max-w-[92vw] p-2.5 rounded border border-white/10 bg-black/70 text-[10px] text-white/80 flex flex-col gap-2">
                                 <div className="flex items-center justify-between gap-2">
@@ -1206,12 +1188,18 @@ const Home = () => {
                             </div>
                         )}
                         <OnboardingModal isOpen={showOnboarding} onComplete={completeOnboarding} />
-                        <CenterControls 
-                            onStart={() => window.location.reload()} 
+                        <CenterControls
+                            onStart={() => window.location.reload()}
                             onMicToggle={toggleVoice}
                             onCamToggle={toggleCamera}
                             isMicActive={isRecording}
                             isCamActive={isCameraActive}
+                            onSelectImage={selectFile}
+                            onScreenshot={captureScreenshot}
+                            visionLoading={visionLoading}
+                            hasPreview={Boolean(previewUrl)}
+                            onAnalyze={() => analyzeImage(inputText || 'Describe what you see.')}
+                            onClearImage={clearSelection}
                         />
                     </div>
                 </div>

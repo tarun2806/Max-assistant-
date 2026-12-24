@@ -131,8 +131,11 @@ class VoskWakeWordEngine(WakeWordEngine):
         sensitivity: float = 0.5,
         model_path: Optional[str] = None,
         sample_rate: int = 16000,
+        phrases: Optional[tuple[str, ...]] = None,
     ):
         super().__init__(phrase=phrase, sensitivity=sensitivity)
+        default_phrases = (self.phrase, "hi max") if self.phrase == "hey max" else (self.phrase,)
+        self.phrases = tuple(dict.fromkeys(p.strip().lower() for p in (phrases or default_phrases) if p.strip()))
         self.model_path = model_path or str(MODELS_DIR / "vosk-small")
         self.sample_rate = sample_rate
         self._recognizer = None
@@ -145,7 +148,7 @@ class VoskWakeWordEngine(WakeWordEngine):
         try:
             import vosk  # type: ignore[import-not-found]
             model = vosk.Model(self.model_path)
-            grammar = json.dumps([self.phrase, "[unk]"])
+            grammar = json.dumps([*self.phrases, "[unk]"])
             self._recognizer = vosk.KaldiRecognizer(model, self.sample_rate, grammar)
         except ImportError:
             self._load_error = "Python package 'vosk' is not installed."
@@ -169,7 +172,8 @@ class VoskWakeWordEngine(WakeWordEngine):
 
     def _matches_phrase(self, text: str) -> bool:
         cleaned = (text or "").strip().lower()
-        return cleaned == self.phrase or f" {self.phrase} " in f" {cleaned} "
+        padded = f" {cleaned} "
+        return any(cleaned == p or f" {p} " in padded for p in self.phrases)
 
     def process_frame(self, pcm_bytes: bytes) -> bool:
         if self._recognizer is None or not pcm_bytes:

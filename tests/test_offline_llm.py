@@ -458,3 +458,70 @@ def test_battery_and_thermal_pressure_policies(tmp_path):
     state["thermal"] = "normal"
     resp = asyncio.run(prov.generate(ModelRequest(prompt="hello")))
     assert resp.text == "ok"
+
+
+def test_planner_agent_uses_local_orchestrator_not_groq(monkeypatch):
+    from unittest.mock import MagicMock
+    from core.planner_agent import PlannerAgent
+
+    monkeypatch.delenv("MAX_LLM_MODE", raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_should_not_be_used")
+
+    bus = MagicMock()
+    planner = PlannerAgent(bus=bus)
+    assert isinstance(planner.llm, LLMOrchestrator)
+    assert planner.llm.llm_mode == LLMMode.LOCAL_ONLY
+    # Groq provider must NOT be registered in LOCAL_ONLY mode
+    assert all(p["name"] != "groq" for p in planner.llm.list_providers())
+
+    # On unavailable local model, PlannerAgent delegates to CognitionAgent safely
+    async def _fail(_prompt):
+        raise ProviderUnavailableError("no local model")
+
+    planner.llm.generate = _fail
+    dag = asyncio.run(planner._get_llm_dag("prompt", "say hi"))
+    assert dag["tasks"]["T1"]["agent"] == "cognition_agent"
+
+
+def test_image_generation_blocked_in_local_only_mode(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    import requests
+    from core.image_gen_adapter import ImageGenAdapter
+    from skills.image_gen_skill import ImageGenSkill
+
+    monkeypatch.delenv("MAX_LLM_MODE", raising=False)
+    mock_get = MagicMock(side_effect=AssertionError("External HTTP request forbidden in local_only mode"))
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    adapter = ImageGenAdapter(output_dir=str(tmp_path / "imgs"))
+    assert adapter.generate("a sunset") is None
+    assert adapter.generate("a sunset", allow_online=True) is None
+    mock_get.assert_not_called()
+
+    emitted = []
+    bus = MagicMock()
+    bus.emit = lambda event, payload: emitted.append((event, payload))
+    skill = ImageGenSkill(bus=bus)
+    skill.handle_generate({"prompt": "a sunset", "request_id": "img-1"})
+    mock_get.assert_not_called()
+    assert len(emitted) == 1
+    assert emitted[0][1].get("error") == "offline_unavailable"
+
+
+def test_semantic_memory_optional_without_chromadb(monkeypatch, tmp_path):
+    import builtins
+    from core.semantic_memory import SemanticMemory
+
+    real_import = builtins.__import__
+
+    def _no_chroma(name, *args, **kwargs):
+        if name == "chromadb":
+            raise ImportError("No module named 'chromadb'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_chroma)
+    mem = SemanticMemory(storage_dir=str(tmp_path / "vectors"))
+    assert mem.enabled is False
+    assert mem.vault is None
+    assert mem.unavailable_reason and "chromadb" in mem.unavailable_reason.lower()
+    assert mem.query("hello") == []

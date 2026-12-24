@@ -31,6 +31,19 @@ class ImageGenSkill:
         if not prompt: return
 
         request_id = payload.get("request_id")
+
+        from core.config import load_settings
+        settings = load_settings(load_dotenv_file=False)
+        allow_online = bool(payload.get("allow_online", False))
+        if not settings.is_cloud_allowed() or not allow_online:
+            logger.info("ImageGenSkill: external image generation blocked by offline policy.")
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Image generation is unavailable offline. No external request was made.",
+                "error": "offline_unavailable",
+                "request_id": request_id,
+            })
+            return
+
         logger.info(f"🎨 ImageGen: Generating image for prompt: {prompt}")
 
         try:

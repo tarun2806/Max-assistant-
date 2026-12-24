@@ -127,22 +127,30 @@ class CommandAgent:
             "contacts": "Contacts",
             "messages": "Messages",
             "facetime": "FaceTime",
-            "safari": "Safari"
+            "safari": "Safari",
+            "whatsapp": "WhatsApp",
+            "mail": "Mail",
+            "spotify": "Spotify",
+            "slack": "Slack",
+            "discord": "Discord",
+            "reminders": "Reminders",
+            "photos": "Photos",
+            "preview": "Preview",
         }
-        
+
         # Normalize name
         target_app = APP_MAP.get(app_name.lower(), app_name)
+        lowered = target_app.strip().lower()
 
-        # Common browser action rather than a desktop app name
-        if target_app.strip().lower() in ("new tab", "tab", "a new tab"):
-            try:
-                from core.platform.macos import MacOSAdapter
-                if MacOSAdapter().open_application("Google Chrome"):
-                    self.bus.emit("OPEN_URL", {"url": "about:blank"})
-                    return "Opened a new browser tab."
-            except Exception as exc:
-                return f"Could not open a new tab: {type(exc).__name__}"
-            return "Could not open a new browser tab."
+        # In-app browser & macOS automation shortcuts (deterministic, offline, shell=False)
+        if lowered in ("new tab", "tab", "a new tab", "chrome new tab", "new tab in chrome"):
+            return self._chrome_tab_action("new")
+        if lowered in ("close tab", "current tab"):
+            return self._chrome_tab_action("close")
+        if lowered in ("reload tab", "refresh tab", "reload page", "refresh page"):
+            return self._chrome_tab_action("reload")
+        if lowered in ("screenshot", "screen shot", "a screenshot"):
+            return self._take_screenshot()
 
         try:
             logger.info(f"🚀 CommandAgent: Launching -> {target_app}")
@@ -152,6 +160,72 @@ class CommandAgent:
             return f"Could not find or open application '{target_app}'."
         except Exception as e:
             return f"Error opening '{target_app}': {type(e).__name__}"
+
+    @staticmethod
+    def _chrome_tab_action(action: str) -> str:
+        """Executes safe AppleScript tab actions inside Google Chrome without shell=True."""
+        scripts = {
+            "new": (
+                'tell application "Google Chrome"\n'
+                '  if (count of windows) = 0 then make new window\n'
+                '  else tell front window to make new tab\n'
+                '  activate\n'
+                'end tell'
+            ),
+            "close": (
+                'tell application "Google Chrome"\n'
+                '  if (count of windows) > 0 then close active tab of front window\n'
+                'end tell'
+            ),
+            "reload": (
+                'tell application "Google Chrome"\n'
+                '  if (count of windows) > 0 then reload active tab of front window\n'
+                'end tell'
+            ),
+        }
+        script = scripts.get(action)
+        if not script:
+            return "Unsupported browser tab action."
+        try:
+            res = subprocess.run(
+                ["osascript", "-e", script],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                labels = {
+                    "new": "Opened a new tab in Google Chrome.",
+                    "close": "Closed the active tab in Google Chrome.",
+                    "reload": "Reloaded the active tab in Google Chrome.",
+                }
+                return labels[action]
+            return f"Chrome action '{action}' failed: {(res.stderr or 'unknown error').strip()[:120]}"
+        except Exception as exc:
+            return f"Could not control Google Chrome: {type(exc).__name__}"
+
+    @staticmethod
+    def _take_screenshot() -> str:
+        """Captures a user-requested macOS screenshot to ~/Desktop safely."""
+        import os
+        import time
+        from pathlib import Path
+
+        dest = Path.home() / "Desktop" / f"MAX_Screenshot_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        try:
+            res = subprocess.run(
+                ["screencapture", "-x", str(dest)],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode == 0 and os.path.exists(dest):
+                return f"Screenshot saved to Desktop ({dest.name})."
+            return "Screenshot failed. Check Screen Recording permission in System Settings."
+        except Exception as exc:
+            return f"Screenshot unavailable: {type(exc).__name__}"
 
     def handle_open_reflex(self, payload: Dict[str, Any]):
         # Priority 1: Direct 'app' key

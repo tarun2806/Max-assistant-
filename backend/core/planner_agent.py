@@ -3,8 +3,10 @@ import asyncio
 import logging
 from typing import Dict, Any
 from core.agent_bus import AgentBus
-from core.llm_engine.groq_client import GroqClient
 from core.capabilities import capability_manager
+from core.config import LLMMode, load_settings
+from core.llm_orchestrator import LLMOrchestrator
+from core.model_provider import OfflineModeError, ProviderUnavailableError
 
 logger = logging.getLogger("PLANNER_AGENT")
 
@@ -15,7 +17,11 @@ class PlannerAgent:
     """
     def __init__(self, bus: AgentBus, llm_client=None):
         self.bus = bus
-        self.llm = llm_client or GroqClient()  # Use provided client or create new one
+        if llm_client is not None:
+            self.llm = llm_client
+        else:
+            settings = load_settings(load_dotenv_file=True)
+            self.llm = LLMOrchestrator(llm_mode=settings.llm_mode)
         
         # Subscribe to planning requests
         self.bus.subscribe("PLAN_REQUEST", self.handle_plan_request)
@@ -141,10 +147,12 @@ class PlannerAgent:
                 dag["goal"] = goal
                 logger.info(f"✅ Planner: DAG generated with {len(dag.get('tasks', {}))} tasks.")
                 return dag
+        except (OfflineModeError, ProviderUnavailableError) as e:
+            logger.info("Planner local LLM unavailable (%s); delegating to CognitionAgent.", type(e).__name__)
         except asyncio.TimeoutError:
-            logger.error(f"⏱️ Planner LLM Timeout (8s). Falling back.")
+            logger.error("Planner LLM Timeout (8s). Falling back.")
         except Exception as e:
-            logger.error(f"❌ Planner LLM Error: {e}")
+            logger.error("Planner LLM Error: %s", type(e).__name__)
         
         # Fallback: Delegate to reasoning
         logger.warning(f"🛡️ Planner Fallback: Delegating to CognitionAgent for: {goal}")

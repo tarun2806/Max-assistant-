@@ -17,29 +17,28 @@ class SemanticMemory:
         self.client = None
         self.collection = None
         self.enabled = False
-        
-        # 3. Secure Vault (Neural Encryption)
-        self.vault = SecureMemoryVault()
-        
+        self.unavailable_reason: Optional[str] = None
+        self.vault = None
+
         try:
             import chromadb
-            from chromadb.config import Settings
-            
-            # Initialize local Chroma client
+        except ImportError:
+            self.unavailable_reason = "Optional dependency 'chromadb' is not installed."
+            logger.info("SemanticMemory unavailable (optional chromadb not installed); using encrypted SQLite memory only.")
+            return
+
+        try:
+            self.vault = SecureMemoryVault()
             self.client = chromadb.PersistentClient(path=self.storage_dir)
-            
-            # Create or get collection
-            # By default, Chroma uses Sentence Transformers (all-MiniLM-L6-v2) 
-            # which is lightweight and local.
             self.collection = self.client.get_or_create_collection(
                 name=self.collection_name,
                 metadata={"hnsw:space": "cosine"}
             )
             self.enabled = True
-            logger.info("🧠 SemanticMemory: ChromaDB vector index initialized.")
+            logger.info("SemanticMemory: ChromaDB vector index initialized.")
         except Exception as e:
-            logger.error(f"❌ SemanticMemory: Failed to initialize: {e}")
-            logger.warning("⚠️ SemanticMemory: Falling back to symbolic-only memory.")
+            self.unavailable_reason = f"ChromaDB initialization failed: {type(e).__name__}"
+            logger.warning("SemanticMemory unavailable (%s); continuing without vector index.", type(e).__name__)
 
     def add_fact(self, fact: str, metadata: Optional[Dict] = None):
         """Vectorize and store a new fact."""

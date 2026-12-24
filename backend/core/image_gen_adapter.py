@@ -17,14 +17,27 @@ class ImageGenAdapter:
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
 
-    def generate(self, prompt: str, style: str = "cinematic", width: int = 1024, height: int = 1024) -> Optional[str]:
+    def generate(
+        self,
+        prompt: str,
+        style: str = "cinematic",
+        width: int = 1024,
+        height: int = 1024,
+        allow_online: bool = False,
+    ) -> Optional[str]:
         """
-        Generates an image and performs a save to disk.
-        Returns: Absolute path to the saved image or None.
+        Generates an image and saves it to disk.
+        Strictly enforces offline-only policy: never calls external APIs
+        when MAX is in local_only mode or without explicit online opt-in.
         """
+        from core.config import load_settings
+        settings = load_settings(load_dotenv_file=False)
+        if not settings.is_cloud_allowed() or not allow_online:
+            logger.info("ImageGenAdapter: external image generation blocked (local_only / not explicitly permitted).")
+            return None
+
         try:
-            # Pollinations.ai simple API
-            # Encode prompt for URL
+            # Pollinations.ai simple API (online opt-in only)
             safe_prompt = requests.utils.quote(f"{prompt}, {style} style, high quality, 8k")
             url = f"https://image.pollinations.ai/prompt/{safe_prompt}?width={width}&height={height}&nologo=true"
             
