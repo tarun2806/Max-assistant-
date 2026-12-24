@@ -24,6 +24,7 @@ node_modules/
 dist/
 dist-ssr/
 dist-release/
+dist-release-candidate/
 *.local
 
 # Local AI models (too large for Git)

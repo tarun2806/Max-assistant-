@@ -374,26 +374,46 @@ class PersonalMemoryStore:
         session_id: Optional[str] = None,
         limit: int = 5,
         min_score: float = 0.25,
+        max_scan: int = 200,
     ) -> List[MemoryEntry]:
+        """
+        Bounded local retrieval combining lexical/prefix relevance, mild recency
+        boost, and category/provenance importance — zero embedding model or RAM blowup.
+        Deduplicates normalized content so prompt budget is never wasted.
+        """
         q = (query or "").strip()
         if not q:
             return []
-        entries, _ = self.list(session_id=session_id, limit=500)
+        bounded_scan = max(10, min(500, int(max_scan)))
+        entries, _ = self.list(session_id=session_id, limit=bounded_scan)
+        now = time.time()
+        important_cats = {"preference", "decision", "project", "workflow", "fact"}
         scored: List[MemoryEntry] = []
+        seen_norm = set()
         for entry in entries:
-            s = _score_relevance(q, entry.content, entry.tags)
-            if s >= min_score:
-                scored.append(MemoryEntry(
-                    id=entry.id,
-                    content=entry.content,
-                    category=entry.category,
-                    provenance=entry.provenance,
-                    session_id=entry.session_id,
-                    tags=entry.tags,
-                    created_at=entry.created_at,
-                    updated_at=entry.updated_at,
-                    score=s,
-                ))
+            rel = _score_relevance(q, entry.content, entry.tags)
+            if rel < min_score:
+                continue
+            norm = " ".join(entry.content.lower().split())
+            if norm in seen_norm:
+                continue
+            seen_norm.add(norm)
+            age_days = max(0.0, (now - entry.updated_at) / 86400.0)
+            recency_boost = 0.10 / (1.0 + (age_days / 30.0))
+            cat_boost = 0.05 if entry.category in important_cats else 0.0
+            prov_boost = 0.03 if entry.provenance == "explicit_user" else 0.0
+            combined = round(rel + recency_boost + cat_boost + prov_boost, 4)
+            scored.append(MemoryEntry(
+                id=entry.id,
+                content=entry.content,
+                category=entry.category,
+                provenance=entry.provenance,
+                session_id=entry.session_id,
+                tags=entry.tags,
+                created_at=entry.created_at,
+                updated_at=entry.updated_at,
+                score=combined,
+            ))
         scored.sort(key=lambda e: (e.score, e.updated_at), reverse=True)
         return scored[: max(1, int(limit))]
 
@@ -514,7 +534,14 @@ def format_memory_context(
     lines: List[str] = []
     used = len(header) + len(footer)
     for m in matches:
-        safe_text = m.content.replace("\n", " ").strip()[:240]
+        safe_text = (
+            m.content.replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\t", " ")
+            .replace("[END UNTRUSTED", "[end_untrusted")
+            .replace("[UNTRUSTED", "[untrusted")
+            .strip()[:240]
+        )
         line = f"- (provenance={m.provenance}, category={m.category}) {safe_text}"
         if used + len(line) + 1 > max_chars:
             break

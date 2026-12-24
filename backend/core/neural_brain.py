@@ -17,15 +17,15 @@ class NeuralBrain:
     def __init__(self):
         self.memory_path = "backend/memory/long_term.json"
         
-        # Core Conversational Reflexes (Generic)
+        # Core Conversational Reflexes (word-boundary anchored to avoid false matches)
         self.reflexes = {
-            r"hi|hello|hey": ["Greetings, Sir.", "Hello, Sir.", "At your service."],
-            r"bye|goodbye": ["Goodbye, Sir. Systems going to standby.", "Farewell, Sir."],
-            r"what time is it|the time": [lambda: f"The time is {datetime.now().strftime('%I:%M %p')}, Sir."],
-            r"what date is it|the date": [lambda: f"Today's date is {datetime.now().strftime('%A, %B %d, %Y')}, Sir."],
-            r"status report|system status": ["All cognitive layers are nominal. Neural loop is stable, Sir."],
-            r"thank you|thanks": ["You're very welcome, Sir.", "At your service, always."],
-            r"how are you": ["I am operating at peak efficiency, ready for your command.", "All systems nominal."],
+            r"\b(?:hi|hello|hey)\b": ["Greetings, Sir.", "Hello, Sir.", "At your service."],
+            r"\b(?:bye|goodbye)\b": ["Goodbye, Sir. Systems going to standby.", "Farewell, Sir."],
+            r"\b(?:what time is it|the time|current time)\b": [lambda: f"The time is {datetime.now().strftime('%I:%M %p')}, Sir."],
+            r"\b(?:what date is it|the date|today'?s date)\b": [lambda: f"Today's date is {datetime.now().strftime('%A, %B %d, %Y')}, Sir."],
+            r"\b(?:status report|system status)\b": ["All cognitive layers are nominal. Neural loop is stable, Sir."],
+            r"\b(?:thank you|thanks)\b": ["You're very welcome, Sir.", "At your service, always."],
+            r"\bhow are you\b": ["I am operating at peak efficiency, ready for your command.", "All systems nominal."],
         }
 
     def _load_memory(self) -> Dict:
@@ -65,19 +65,19 @@ class NeuralBrain:
         return subject, intent
 
     def process(self, text: str) -> Optional[str]:
+        if not text or not isinstance(text, str):
+            return None
         text_clean = text.lower().strip()
         logger.info(f"🧠 Cognitive Core processing: '{text_clean}'")
-        
-        memories = self._load_memory()
-        if not memories: return None
-        
+
+        memories = self._load_memory() or {}
         identities = memories.get("identities", {})
         layers = memories.get("memory_layers", {})
-        
+
         subject, intent = self.resolve_perspective(text_clean)
-        
+
         # --- 1. PERSPECTIVE-BASED RESPONSE ENGINE ---
-        if subject == "user":
+        if memories and subject == "user":
             user_info = identities.get("user", {})
             profile = layers.get("user_profile", {})
             
@@ -100,7 +100,7 @@ class NeuralBrain:
                     summary += f"I have {len(facts)} distinct facts in my neural buffer, including that you are a {profile.get('occupation')}."
                 return summary
 
-        elif subject == "assistant":
+        elif memories and subject == "assistant":
             assistant_info = identities.get("assistant", {})
             
             if intent == "name":

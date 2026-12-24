@@ -31,6 +31,8 @@ class AudioPipelineWorker:
         chunk_frames: int = 1600,  # 100ms at 16kHz
         max_recording_bytes: int = 16000 * 2 * 30,  # 30s PCM16 mono
         stream_factory: Optional[Callable[[], object]] = None,
+        unload_llm_fn: Optional[Callable[[], bool]] = None,
+        resource_policy_fn: Optional[Callable[[], dict]] = None,
     ):
         self.controller = controller
         self.wake_engine = wake_engine
@@ -40,6 +42,8 @@ class AudioPipelineWorker:
         self.chunk_frames = chunk_frames
         self.max_recording_bytes = max(chunk_frames * 2, int(max_recording_bytes))
         self._stream_factory = stream_factory
+        self._unload_llm_fn = unload_llm_fn or self._default_unload_llm
+        self._resource_policy_fn = resource_policy_fn or self._default_resource_policy
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -47,6 +51,22 @@ class AudioPipelineWorker:
         self._stream = None
         self._audio_ctx = None
         self.last_error: Optional[str] = None
+
+    @staticmethod
+    def _default_unload_llm() -> bool:
+        try:
+            from core.llm_engine.model_manager import get_local_model_manager
+            return get_local_model_manager().unload()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _default_resource_policy() -> dict:
+        try:
+            from core.llm_engine.model_manager import get_local_model_manager
+            return get_local_model_manager().resource_policy()
+        except Exception:
+            return {"allow_inference": True, "reason": None}
 
     def _open_default_stream(self):
         try:
@@ -95,6 +115,11 @@ class AudioPipelineWorker:
                 return True
             if self.controller.muted:
                 logger.info("AudioPipelineWorker: muted; not starting capture.")
+                return False
+            policy = self._resource_policy_fn() or {}
+            if not policy.get("allow_inference", True):
+                self.last_error = policy.get("reason") or "Paused due to thermal pressure."
+                logger.warning("AudioPipelineWorker: paused (%s).", self.last_error)
                 return False
             wake_status = self.wake_engine.status()
             if not wake_status.available:
@@ -169,6 +194,16 @@ class AudioPipelineWorker:
     def _transcribe_and_submit(self, pcm_bytes: bytes) -> Optional[str]:
         if self._stop_event.is_set() or self.controller.muted:
             return None
+        policy = self._resource_policy_fn() or {}
+        if not policy.get("allow_inference", True):
+            self.last_error = policy.get("reason") or "Transcription paused due to thermal pressure."
+            self.controller.transition(VoiceState.IDLE, reason="thermal_pause")
+            return None
+        # Coordinate memory: avoid keeping local LLM resident while running STT.
+        try:
+            self._unload_llm_fn()
+        except Exception:
+            pass
         try:
             self.controller.transition(VoiceState.TRANSCRIBING, reason="stt_started")
             samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
@@ -183,6 +218,14 @@ class AudioPipelineWorker:
             logger.error("AudioPipeline transcription error: %s", type(exc).__name__)
             self.controller.recover_from_error(f"STT error: {type(exc).__name__}")
             return None
+        finally:
+            # Release STT weights immediately after utterance so LLM/TTS have full RAM headroom.
+            unload_stt = getattr(self.stt, "unload", None)
+            if callable(unload_stt):
+                try:
+                    unload_stt()
+                except Exception:
+                    pass
 
     def _run_loop(self):
         try:

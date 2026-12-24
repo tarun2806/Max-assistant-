@@ -26,7 +26,7 @@ elif [[ "${RELEASE_MODE}" == "1" ]]; then
   exit 4
 fi
 
-OUT_DIR="${ROOT_DIR}/dist-release"
+OUT_DIR="${MAX_OUT_DIR:-${ROOT_DIR}/dist-release}"
 APP_DIR="${OUT_DIR}/MAX-${ARCH}.app"
 CONTENTS="${APP_DIR}/Contents"
 MIN_MACOS="${MAX_MIN_MACOS_VERSION:-14.0}"

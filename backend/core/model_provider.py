@@ -103,7 +103,7 @@ class ModelRouter:
 
     def __init__(
         self,
-        llm_mode: LLMMode = LLMMode.HYBRID,
+        llm_mode: LLMMode = LLMMode.LOCAL_ONLY,
         default_provider: Optional[str] = None,
         fallback_provider: Optional[str] = None,
     ):

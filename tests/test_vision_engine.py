@@ -338,3 +338,51 @@ async def test_groq_client_vision_mime_detection_and_empty_error(monkeypatch):
     with pytest.raises(GroqAPIError, match="empty"):
         await client.analyze_image(base64.b64encode(_make_png_bytes()).decode("ascii"))
 
+
+def test_opencv_preprocess_and_screenshot_compare_and_thermal_pause():
+    import asyncio
+    import cv2
+    import numpy as np
+    from core.vision.engine import compare_screenshots_cv, preprocess_image_cv
+    from core.vision.types import VisualAnalysisRequest, VisualInputType, VisualValidationError
+
+    # Create two synthetic PNGs
+    img_a = np.full((300, 400, 3), 240, dtype=np.uint8)
+    ok_a, enc_a = cv2.imencode(".png", img_a)
+    assert ok_a
+    bytes_a = enc_a.tobytes()
+
+    img_b = img_a.copy()
+    cv2.rectangle(img_b, (50, 50), (180, 140), (0, 0, 255), -1)
+    ok_b, enc_b = cv2.imencode(".png", img_b)
+    assert ok_b
+    bytes_b = enc_b.tobytes()
+
+    # Preprocess resizes oversized dimension cleanly and returns quality metrics
+    prep = preprocess_image_cv(bytes_a, max_dimension=200)
+    assert max(prep["width"], prep["height"]) == 200
+    assert prep["resized"] is True
+    assert isinstance(prep["blur_score"], float)
+    assert isinstance(prep["brightness"], float)
+
+    # Invalid image rejected
+    with pytest.raises(VisualValidationError):
+        preprocess_image_cv(b"not-an-image")
+
+    # Identical screenshots report identical=True, diff_ratio=0.0
+    same = compare_screenshots_cv(bytes_a, bytes_a)
+    assert same["identical"] is True and same["diff_ratio"] == 0.0 and same["changed_regions"] == []
+
+    # Modified screenshot detects changed region
+    diff = compare_screenshots_cv(bytes_a, bytes_b)
+    assert diff["identical"] is False and diff["diff_ratio"] > 0.0 and len(diff["changed_regions"]) >= 1
+
+    # Thermal pressure pauses vision model inference honestly
+    engine = VisualIntelligenceEngine(
+        resource_policy_fn=lambda: {"allow_inference": False, "reason": "Thermal pressure is serious."}
+    )
+    vi = engine.create_input(bytes_a, input_type=VisualInputType.SCREENSHOT, source="user_capture")
+    res = asyncio.run(engine.analyze(VisualAnalysisRequest(visual_input=vi, run_ocr=False, run_vision_model=True)))
+    assert "thermal" in (res.error or "").lower()
+    assert not res.description
+

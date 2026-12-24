@@ -22,6 +22,101 @@ MAX_VIDEO_FRAMES = 12
 MAX_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
+def preprocess_image_cv(
+    image_bytes: bytes,
+    max_dimension: int = 1280,
+) -> Dict[str, Any]:
+    """
+    Lightweight OpenCV image preprocessing & quality metrics for validated images.
+    Resizes oversized images to bound memory/OCR cost and releases arrays on return.
+    """
+    validate_image_bytes(image_bytes)
+    import cv2
+    import numpy as np
+
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise VisualValidationError("OpenCV could not decode image bytes.")
+
+    orig_h, orig_w = frame.shape[:2]
+    resized = False
+    if max(orig_h, orig_w) > max_dimension:
+        scale = max_dimension / float(max(orig_h, orig_w))
+        frame = cv2.resize(frame, (max(1, int(orig_w * scale)), max(1, int(orig_h * scale))))
+        resized = True
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    brightness = float(gray.mean())
+    ok, encoded = cv2.imencode(".png", frame)
+    if not ok:
+        raise VisualValidationError("OpenCV failed to re-encode preprocessed image.")
+
+    out_h, out_w = frame.shape[:2]
+    del gray, frame, arr
+    return {
+        "original_width": orig_w,
+        "original_height": orig_h,
+        "width": out_w,
+        "height": out_h,
+        "resized": resized,
+        "blur_score": round(blur_score, 2),
+        "brightness": round(brightness, 2),
+        "data": encoded.tobytes(),
+    }
+
+
+def compare_screenshots_cv(
+    img_a_bytes: bytes,
+    img_b_bytes: bytes,
+    max_dimension: int = 1024,
+    diff_threshold: int = 25,
+) -> Dict[str, Any]:
+    """
+    Deterministically compares two user-provided screenshots via OpenCV without
+    loading any VLM. Returns diff ratio and bounding regions of major changes.
+    """
+    validate_image_bytes(img_a_bytes)
+    validate_image_bytes(img_b_bytes)
+    import cv2
+    import numpy as np
+
+    a = cv2.imdecode(np.frombuffer(img_a_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    b = cv2.imdecode(np.frombuffer(img_b_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if a is None or b is None:
+        raise VisualValidationError("OpenCV could not decode one or both screenshots.")
+
+    h = min(a.shape[0], b.shape[0], max_dimension)
+    w = min(a.shape[1], b.shape[1], max_dimension)
+    a_rs = cv2.resize(a, (max(1, w), max(1, h)))
+    b_rs = cv2.resize(b, (max(1, w), max(1, h)))
+
+    diff = cv2.absdiff(cv2.cvtColor(a_rs, cv2.COLOR_BGR2GRAY), cv2.cvtColor(b_rs, cv2.COLOR_BGR2GRAY))
+    _, thresh = cv2.threshold(diff, diff_threshold, 255, cv2.THRESH_BINARY)
+    changed_px = int(np.count_nonzero(thresh))
+    total_px = max(1, thresh.size)
+    diff_ratio = round(changed_px / float(total_px), 4)
+
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    regions = []
+    for c in sorted(contours, key=cv2.contourArea, reverse=True)[:10]:
+        area = cv2.contourArea(c)
+        if area < 50:
+            continue
+        x, y, rw, rh = cv2.boundingRect(c)
+        regions.append({"x": int(x), "y": int(y), "w": int(rw), "h": int(rh)})
+
+    del diff, thresh, a_rs, b_rs, a, b
+    return {
+        "width": w,
+        "height": h,
+        "diff_ratio": diff_ratio,
+        "changed_regions": regions,
+        "identical": changed_px == 0,
+    }
+
+
 def sample_video_frames(
     video_path: str,
     interval_s: float = 1.0,
@@ -80,8 +175,17 @@ class VisualIntelligenceEngine:
     - Cleans up all temporary files unconditionally.
     """
 
-    def __init__(self, model_router: Optional[ModelRouter] = None):
+    def __init__(self, model_router: Optional[ModelRouter] = None, resource_policy_fn=None):
         self.model_router = model_router
+        self._resource_policy_fn = resource_policy_fn or self._default_resource_policy
+
+    @staticmethod
+    def _default_resource_policy() -> Dict[str, Any]:
+        try:
+            from core.llm_engine.model_manager import get_local_model_manager
+            return get_local_model_manager().resource_policy()
+        except Exception:
+            return {"allow_inference": True, "reason": None}
 
     def create_input(
         self,
@@ -173,8 +277,12 @@ class VisualIntelligenceEngine:
                 if not request.run_vision_model:
                     result.error = f"OCR failed: {type(exc).__name__}"
 
-        # 2. Policy-gated Vision Model inference via ModelRouter
+        # 2. Policy-gated Vision Model inference via ModelRouter (paused under serious thermal pressure)
         if request.run_vision_model:
+            policy = self._resource_policy_fn() or {}
+            if not policy.get("allow_inference", True):
+                result.error = policy.get("reason") or "Vision model paused due to thermal pressure."
+                return result
             if self.model_router is None:
                 if not result.ocr_text:
                     result.error = "No vision model provider is configured."

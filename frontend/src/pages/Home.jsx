@@ -314,6 +314,16 @@ const Home = () => {
         refreshSystem, toggleMonitoring, updateSystemPrefs, updateNotifPrefs,
     } = useSystemIntel(API_BASE_URL);
     const [showSystem, setShowSystem] = useState(false);
+    const [localLlmStatus, setLocalLlmStatus] = useState(null);
+    const refreshLocalLlm = useCallback(async () => {
+        try {
+            const headers = AUTH_TOKEN ? { Authorization: `Bearer ${AUTH_TOKEN}` } : {};
+            const res = await axios.get(`${API_BASE_URL}/llm/local/status`, { headers, timeout: 4000 });
+            setLocalLlmStatus(res.data);
+        } catch {
+            setLocalLlmStatus(null);
+        }
+    }, []);
     const {
         status: proactiveStatus, insights: proactiveInsights, preview: proactivePreview,
         setPreview: setProactivePreview, loading: proactiveLoading, error: proactiveError,
@@ -346,15 +356,19 @@ const Home = () => {
         setShowMemory(section === 'MEMORY');
         setShowSettings(section === 'SETTINGS');
         if (section === 'TASKS') refreshTasks();
-        if (section === 'SYSTEM') refreshSystem(false);
+        if (section === 'SYSTEM') {
+            refreshSystem(false);
+            refreshLocalLlm();
+        }
         if (section === 'PROACTIVE') refreshProactive();
         if (section === 'MEMORY') refreshMemory('');
         if (section === 'SETTINGS') {
             refreshSystem(false);
+            refreshLocalLlm();
             refreshProactive();
             refreshMemory('');
         }
-    }, [refreshTasks, refreshSystem, refreshProactive, refreshMemory]);
+    }, [refreshTasks, refreshSystem, refreshLocalLlm, refreshProactive, refreshMemory]);
     const { updateTelemetry, updateAudioLevel, audioLevel } = useContext(PerformanceContext);
     const [messages, setMessages] = useState([]);
     const [inputText, setInputText] = useState("");
@@ -700,7 +714,10 @@ const Home = () => {
                                 onClick={() => {
                                     const next = !showSystem;
                                     setShowSystem(next);
-                                    if (next) refreshSystem(false);
+                                    if (next) {
+                                        refreshSystem(false);
+                                        refreshLocalLlm();
+                                    }
                                 }}
                                 aria-label="Toggle system intelligence panel"
                                 className="px-2 py-1 rounded border border-white/15 text-white/70 hover:text-white"
@@ -811,7 +828,7 @@ const Home = () => {
                                     <div className="flex items-center gap-1">
                                         <button
                                             disabled={sysLoading}
-                                            onClick={() => refreshSystem(true)}
+                                            onClick={() => { refreshSystem(true); refreshLocalLlm(); }}
                                             className="px-1.5 py-0.5 rounded border border-white/15 hover:text-white disabled:opacity-40"
                                         >
                                             {sysLoading ? '...' : 'REFRESH'}
@@ -880,6 +897,39 @@ const Home = () => {
                                                 </div>
                                             )}
                                         </div>
+                                        {localLlmStatus && (
+                                            <div className="bg-white/5 rounded px-2 py-1 flex flex-col gap-0.5">
+                                                <div className="flex justify-between">
+                                                    <span className="text-white/40">LOCAL LLM</span>
+                                                    <span className={localLlmStatus.model_loaded ? 'text-emerald-400' : 'text-white/60'}>
+                                                        {localLlmStatus.model_loaded ? 'LOADED' : 'UNLOADED'}
+                                                    </span>
+                                                </div>
+                                                <div className="flex justify-between text-white/60">
+                                                    <span>MODEL</span>
+                                                    <span className="truncate max-w-[175px]">
+                                                        {localLlmStatus.model_name || 'None'}
+                                                    </span>
+                                                </div>
+                                                <div className="flex justify-between text-white/50">
+                                                    <span>POWER / THERM</span>
+                                                    <span>
+                                                        {localLlmStatus.power_source || 'unknown'} / {localLlmStatus.thermal_status || 'unavailable'}
+                                                    </span>
+                                                </div>
+                                                <div className="flex justify-between text-white/50">
+                                                    <span>THREADS / RSS</span>
+                                                    <span>
+                                                        {localLlmStatus.n_threads ?? '-'}t / {localLlmStatus.process_rss_mb ?? '-'} MB
+                                                    </span>
+                                                </div>
+                                                {(localLlmStatus.throttled || localLlmStatus.last_error) && (
+                                                    <div className="text-amber-400/90 text-[9px] leading-tight pt-0.5">
+                                                        {localLlmStatus.throttle_reason || localLlmStatus.last_error}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
                                         <div className="flex items-center justify-between gap-1 text-[9px]">
                                             <button
                                                 onClick={() => updateSystemPrefs({ window_titles_enabled: !sysOverview.preferences?.window_titles_enabled })}

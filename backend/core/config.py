@@ -50,7 +50,7 @@ DEFAULT_CORS_ORIGINS: Tuple[str, ...] = (
 
 def _parse_llm_mode(raw: str | None) -> LLMMode:
     if not raw:
-        return LLMMode.HYBRID
+        return LLMMode.LOCAL_ONLY
     normalized = raw.strip().lower()
     for mode in LLMMode:
         if mode.value == normalized:
@@ -167,7 +167,7 @@ def load_settings(load_dotenv_file: bool = True) -> Settings:
     llm_mode = _parse_llm_mode(os.getenv("MAX_LLM_MODE"))
     default_provider = os.getenv(
         "MAX_DEFAULT_PROVIDER",
-        "local" if llm_mode == LLMMode.LOCAL_ONLY else "groq",
+        "llama_cpp" if llm_mode == LLMMode.LOCAL_ONLY else "groq",
     ).strip().lower()
     raw_fallback = os.getenv("MAX_FALLBACK_PROVIDER")
     fallback_provider = raw_fallback.strip().lower() if raw_fallback else None

@@ -132,38 +132,26 @@ class CommandAgent:
         
         # Normalize name
         target_app = APP_MAP.get(app_name.lower(), app_name)
-        
+
+        # Common browser action rather than a desktop app name
+        if target_app.strip().lower() in ("new tab", "tab", "a new tab"):
+            try:
+                from core.platform.macos import MacOSAdapter
+                if MacOSAdapter().open_application("Google Chrome"):
+                    self.bus.emit("OPEN_URL", {"url": "about:blank"})
+                    return "Opened a new browser tab."
+            except Exception as exc:
+                return f"Could not open a new tab: {type(exc).__name__}"
+            return "Could not open a new browser tab."
+
         try:
             logger.info(f"🚀 CommandAgent: Launching -> {target_app}")
-            # Try exact name first using SecurityManager
-            try:
-                SecurityManager.execute_safe(["open", "-a", target_app])
+            from core.platform.macos import MacOSAdapter
+            if MacOSAdapter().open_application(target_app):
                 return f"Successfully opened {target_app}"
-            except Exception:
-                # Fallback: Try fuzzy search
-                try:
-                    # mdfind is allowed
-                    proc = SecurityManager.execute_safe(
-                        ["mdfind", f"kMDItemContentType == 'com.apple.application-bundle' && kMDItemDisplayName == '*{target_app}*'"],
-                        capture_output=True, text=True
-                    )
-                    search_res = proc.stdout.strip().split('\n')[0]
-                    
-                    if search_res:
-                        SecurityManager.execute_safe(["open", search_res])
-                        logger.info(f"✅ Fuzzy Match Success: {search_res}")
-                        return f"Launched fuzzy match: {search_res}"
-                    else:
-                        raise Exception("No fuzzy match found.")
-                except:
-                    # Final Fallback: URL assumes domain
-                    domain = f"{app_name.lower().replace(' ', '')}.com"
-                    self.bus.emit("OPEN_URL", {"url": f"https://{domain}"})
-                    self.bus.emit("UI_TEXT", {"text": f"Redirecting to {domain}, Sir."})
-                    return f"App not found, redirected to {domain}"
-
+            return f"Could not find or open application '{target_app}'."
         except Exception as e:
-            return f"Error: {str(e)}"
+            return f"Error opening '{target_app}': {type(e).__name__}"
 
     def handle_open_reflex(self, payload: Dict[str, Any]):
         # Priority 1: Direct 'app' key

@@ -4,6 +4,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 from core.config import LLMMode, load_settings
 from core.llm_engine.groq_client import GroqClient
 from core.llm_engine.groq_provider import GroqProvider
+from core.llm_engine.llama_cpp_provider import LlamaCppProvider
 from core.llm_engine.local_brain import MaxBrain
 from core.llm_engine.ollama_provider import OllamaProvider
 from core.model_provider import (
@@ -36,6 +37,7 @@ class LLMOrchestrator:
         router: Optional[ModelRouter] = None,
         groq_client: Optional[GroqClient] = None,
         ollama_provider: Optional[OllamaProvider] = None,
+        llama_cpp_provider: Optional[LlamaCppProvider] = None,
     ):
         settings = load_settings(load_dotenv_file=True)
         self.llm_mode = llm_mode if llm_mode is not None else settings.llm_mode
@@ -52,8 +54,10 @@ class LLMOrchestrator:
                 default_provider=default_name,
                 fallback_provider=fallback_name,
             )
+            self.llama_cpp = llama_cpp_provider if llama_cpp_provider is not None else LlamaCppProvider()
             self.ollama = ollama_provider if ollama_provider is not None else OllamaProvider()
             self.groq = groq_client if groq_client is not None else GroqClient(api_key=settings.groq_api_key)
+            self.router.register(self.llama_cpp)
             self.router.register(self.ollama)
             self.router.register(GroqProvider(client=self.groq))
 

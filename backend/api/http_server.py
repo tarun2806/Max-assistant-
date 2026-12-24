@@ -1092,6 +1092,13 @@ async def get_system_stats():
     return latest_telemetry
 
 
+@app.get("/llm/local/status", dependencies=[Depends(verify_token)])
+async def get_local_llm_status():
+    """Authenticated non-sensitive status of the offline local GGUF model manager."""
+    from core.llm_engine.model_manager import get_local_model_manager
+    return get_local_model_manager().status()
+
+
 class SystemPreferencesRequest(BaseModel):
     hardware_monitoring_enabled: Optional[bool] = None
     app_awareness_enabled: Optional[bool] = None

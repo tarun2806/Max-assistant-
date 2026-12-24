@@ -239,7 +239,60 @@ class CognitionAgent:
             except Exception as e:
                 logger.warning(f"⚠️ Local Brain Skip: {e}", request_id=request_id)
             
-            # 0.1 CAPABILITY DISCOVERY (Prevent Hallucination)
+            # 0.1 DETERMINISTIC SYSTEM INTELLIGENCE FAST-PATH (no LLM load for direct hardware queries)
+            try:
+                from core.system_intel import get_system_intelligence
+                sys_intel = get_system_intelligence()
+                low_prompt = (prompt or "").strip().lower()
+                direct_sys_triggers = (
+                    "battery level", "battery percent", "how much battery", "my battery",
+                    "how much ram", "free memory", "memory usage", "available memory",
+                    "cpu usage", "cpu load", "storage space", "disk space", "free storage",
+                )
+                if any(trig in low_prompt for trig in direct_sys_triggers):
+                    snap = sys_intel.get_overview(force=False)
+                    hw = snap.get("hardware") or {}
+                    parts = []
+                    if "battery" in low_prompt:
+                        b = hw.get("battery") or {}
+                        parts.append(
+                            f"Battery is at {b.get('percent')}% ({b.get('power_source') or 'unknown'} power)."
+                            if b.get("available") else "Battery status is unavailable on this Mac."
+                        )
+                    if any(k in low_prompt for k in ("ram", "memory")):
+                        m = hw.get("memory") or {}
+                        if m.get("available"):
+                            free_gb = m.get("available_bytes", 0) / (1024 ** 3)
+                            total_gb = m.get("total_bytes", 0) / (1024 ** 3)
+                            parts.append(f"Memory: {free_gb:.1f} GB available of {total_gb:.1f} GB ({m.get('percent')}% used).")
+                        else:
+                            parts.append("Memory status is currently unavailable.")
+                    if "cpu" in low_prompt:
+                        c = hw.get("cpu") or {}
+                        parts.append(
+                            f"CPU usage is {c.get('percent')}% ({c.get('logical_cores')} logical cores)."
+                            if c.get("available") else "CPU status is currently unavailable."
+                        )
+                    if any(k in low_prompt for k in ("storage", "disk")):
+                        s = hw.get("storage") or {}
+                        if s.get("available"):
+                            free_gb = s.get("free_bytes", 0) / (1024 ** 3)
+                            parts.append(f"Storage: {free_gb:.1f} GB free ({s.get('free_percent')}% available).")
+                        else:
+                            parts.append("Storage status is currently unavailable.")
+                    if parts:
+                        reply = " ".join(parts)
+                        self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+                        self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                            "text": reply,
+                            "request_id": request_id,
+                            "source": "system_intel_deterministic",
+                        }, sender="cognition_agent")
+                        return
+            except Exception as sys_fast_exc:
+                logger.warning("SystemIntelligence fast-path skipped: %s", type(sys_fast_exc).__name__, request_id=request_id)
+
+            # 0.1b CAPABILITY DISCOVERY (Prevent Hallucination)
             capability_context = capability_manager.get_manifest_prompt()
 
             # 0.2 MULTI-STEP AUTONOMOUS TASK ROUTING (strictly validated; never runs on ordinary chat)
@@ -251,14 +304,7 @@ class CognitionAgent:
                     rec = task_engine.plan_request(prompt, session_id=task_sid)
                     if rec.status.value == "pending":
                         rec = task_engine.run_task(rec.task_id, session_id=task_sid)
-                    if rec.status.value == "awaiting_approval":
-                        reply = f"Task {rec.task_id} is awaiting your explicit approval before executing a sensitive step."
-                    elif rec.status.value == "completed":
-                        reply = rec.final_summary or f"Task {rec.task_id} completed."
-                    elif rec.status.value == "needs_clarification":
-                        reply = rec.final_summary or "Please clarify the requested task."
-                    else:
-                        reply = f"Task {rec.task_id} ended with status '{rec.status.value}': {rec.error or rec.final_summary}"
+                    reply = self._format_task_reply(rec)
                     self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
                     self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                         "text": reply,
@@ -269,6 +315,25 @@ class CognitionAgent:
                     return
             except Exception as task_exc:
                 logger.warning("Autonomous task routing skipped: %s", type(task_exc).__name__, request_id=request_id)
+
+            # 0.3 AMBIGUOUS FOLLOW-UP & STRUCTURED ACTION PROPOSAL BRIDGE
+            from core.structured_reasoning import (
+                is_action_proposal_candidate,
+                is_ambiguous_followup,
+            )
+            if is_ambiguous_followup(prompt):
+                self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": "Could you clarify which specific action and target you want me to perform?",
+                    "needs_clarification": True,
+                    "request_id": request_id,
+                }, sender="cognition_agent")
+                return
+
+            if is_action_proposal_candidate(prompt):
+                handled = await self._try_structured_action_proposal(prompt, payload, request_id)
+                if handled:
+                    return
             
             # 0.5 SHORT-TERM MEMORY RETRIEVAL
             stm_context_str = ""
@@ -406,11 +471,8 @@ class CognitionAgent:
             conversation_context.append_turn(session_id, "user", prompt)
             conversation_context.append_turn(session_id, "assistant", clean_response)
 
-            if len(prompt) > 10 and self.bus.loop and self.bus.loop.is_running():
-                asyncio.run_coroutine_threadsafe(
-                    self._analyze_memory_consequences(prompt, clean_response, request_id),
-                    self.bus.loop,
-                )
+            # No automatic background reflection LLM calls or unconfirmed memory writes.
+            # Personal memory is explicit user opt-in only via PersonalMemoryStore.
 
             # Finalize response (no unconfirmed regex auto-save side-effects)
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
@@ -452,7 +514,11 @@ class CognitionAgent:
             if isinstance(e, OfflineModeError):
                 user_msg = "Cloud models are blocked because MAX is in local_only mode."
             elif isinstance(e, ProviderUnavailableError):
-                user_msg = "No permitted AI model provider is currently available."
+                user_msg = (
+                    "The local offline AI model is currently unavailable "
+                    "(missing runtime/model, insufficient RAM, or paused for thermal pressure). "
+                    "Deterministic commands still work."
+                )
             else:
                 user_msg = "I encountered an error generating a response. Please try again."
 
@@ -473,6 +539,95 @@ class CognitionAgent:
         finally:
             self.bus.emit("AGENT_STATUS", {"agent": "cognition", "status": "idle"})
             logger.info(f"🧠 CognitionAgent: Thinking session finalized for {request_id}")
+
+    @staticmethod
+    def _format_task_reply(rec) -> str:
+        if rec.status.value == "awaiting_approval":
+            return f"Task {rec.task_id} is awaiting your explicit approval before executing a sensitive step."
+        if rec.status.value == "completed":
+            return rec.final_summary or f"Task {rec.task_id} completed."
+        if rec.status.value == "needs_clarification":
+            return rec.final_summary or "Please clarify the requested task."
+        return f"Task {rec.task_id} ended with status '{rec.status.value}': {rec.error or rec.final_summary}"
+
+    async def _try_structured_action_proposal(
+        self,
+        prompt: str,
+        payload: Dict[str, Any],
+        request_id: str,
+    ) -> bool:
+        """
+        Narrowly scoped production bridge:
+        LLM structured JSON proposal -> strict validation (bounded retry, same model)
+        -> ToolRegistry mapping -> AutonomousTaskEngine -> PermissionManager -> response.
+        Never executes unvalidated model output or bypasses permissions.
+        """
+        from core.structured_reasoning import (
+            map_proposal_to_task_step,
+            parse_reasoning_with_retry,
+        )
+        from core.tasks import get_task_engine
+
+        sys_prompt = (
+            "Return ONLY valid JSON with keys: intent, action, target, parameters, "
+            "requires_confirmation, confidence, explanation. "
+            "Allowed intents: chat, open_app, close_app, open_url, file_operation, system_status, memory_recall, clarification, unsupported. "
+            "Allowed actions: respond, ask_clarification, open_app, close_app, open_url, find_file, read_file, move_file, delete_file, system_status, memory_search. "
+            "Never output shell commands."
+        )
+        raw_out = await self.llm.generate(prompt, extra_context=sys_prompt, timeout_s=30.0)
+
+        async def _retry(err: str) -> str:
+            retry_ctx = f"{sys_prompt}\nPrevious output was invalid ({err}). Return ONLY a corrected JSON object."
+            return await self.llm.generate(prompt, extra_context=retry_ctx, timeout_s=30.0)
+
+        proposal, err = await parse_reasoning_with_retry(raw_out, retry_fn=_retry, max_retries=1)
+        if proposal is None:
+            self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "I could not validate a safe action for that request. Please rephrase with the exact action and target.",
+                "needs_clarification": True,
+                "request_id": request_id,
+            }, sender="cognition_agent")
+            return True
+
+        if proposal.action in ("respond", "none"):
+            return False
+
+        if proposal.action == "ask_clarification":
+            self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": proposal.explanation or "Could you clarify what action and target you mean?",
+                "needs_clarification": True,
+                "request_id": request_id,
+            }, sender="cognition_agent")
+            return True
+
+        step, map_err = map_proposal_to_task_step(proposal)
+        if step is None:
+            self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": map_err or "Please clarify which supported action you would like to run.",
+                "needs_clarification": True,
+                "request_id": request_id,
+            }, sender="cognition_agent")
+            return True
+
+        task_sid = payload.get("session_id") or (payload.get("context") or {}).get("session_id") or ""
+        task_engine = get_task_engine()
+        rec = task_engine.plan_request(prompt, session_id=task_sid, explicit_steps=[step])
+        if rec.status.value == "pending":
+            rec = task_engine.run_task(rec.task_id, session_id=task_sid)
+        reply = self._format_task_reply(rec)
+        self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
+        self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+            "text": reply,
+            "task_id": rec.task_id,
+            "task_status": rec.status.value,
+            "source": "structured_reasoning_task",
+            "request_id": request_id,
+        }, sender="cognition_agent")
+        return True
 
     async def _analyze_memory_consequences(self, user_text: str, assistant_text: str, request_id: str):
         """

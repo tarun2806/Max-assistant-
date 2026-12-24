@@ -481,4 +481,91 @@ def test_voice_start_endpoint_auth_idempotency_mute_unavailable_and_restart(monk
     client.post("/voice/stop", headers=headers)
 
 
+def test_audio_pipeline_llm_stt_coordination_and_thermal_pause():
+    from core.voice.pipeline import AudioPipelineWorker
+    from core.voice.session import VoiceSessionController
+    from core.voice.wake_word import WakeWordStatus
+
+    order = []
+
+    class _Wake:
+        def status(self):
+            return WakeWordStatus("mock_vosk", "hey max", True, "ready")
+
+        def process_frame(self, frame):
+            return True
+
+        def reset(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _STT:
+        def process_chunks(self, samples, sample_rate=16000):
+            order.append("stt_run")
+            return "hello max"
+
+        def unload(self):
+            order.append("stt_unloaded")
+
+    mock_bus = MagicMock()
+    ctrl = VoiceSessionController(mock_bus, session_id="voice_phase3")
+
+    # 1. Serious thermal pressure blocks pipeline start & transcription cleanly
+    worker_hot = AudioPipelineWorker(
+        controller=ctrl,
+        wake_engine=_Wake(),
+        stt_engine=_STT(),
+        unload_llm_fn=lambda: order.append("llm_unloaded"),
+        resource_policy_fn=lambda: {"allow_inference": False, "reason": "Thermal pressure is serious."},
+    )
+    assert worker_hot.start() is False
+    assert "thermal" in (worker_hot.last_error or "").lower()
+    assert worker_hot._transcribe_and_submit(b"\x00\x00" * 160) is None
+    assert "stt_run" not in order
+
+    # 2. Normal policy: unloads LLM before STT, runs STT, unloads STT immediately after
+    worker = AudioPipelineWorker(
+        controller=ctrl,
+        wake_engine=_Wake(),
+        stt_engine=_STT(),
+        unload_llm_fn=lambda: order.append("llm_unloaded"),
+        resource_policy_fn=lambda: {"allow_inference": True, "reason": None},
+    )
+    ctrl.start_wake_listening()
+    ctrl.on_wake_detected()
+    ctrl.start_recording()
+    text = worker._transcribe_and_submit(b"\x00\x00" * 160)
+    assert text == "hello max"
+    assert order == ["llm_unloaded", "stt_run", "stt_unloaded"]
+    mock_bus.emit.assert_called()
+
+    # 3. Failed transcription still unloads STT and recovers cleanly (no leaked model)
+    order.clear()
+
+    class _FailingSTT:
+        def process_chunks(self, samples, sample_rate=16000):
+            order.append("stt_fail_run")
+            raise RuntimeError("simulated decode error")
+
+        def unload(self):
+            order.append("stt_fail_unloaded")
+
+    worker_fail = AudioPipelineWorker(
+        controller=ctrl,
+        wake_engine=_Wake(),
+        stt_engine=_FailingSTT(),
+        unload_llm_fn=lambda: order.append("llm_unloaded"),
+        resource_policy_fn=lambda: {"allow_inference": True, "reason": None},
+    )
+    ctrl.stop()
+    ctrl.start_wake_listening()
+    ctrl.on_wake_detected()
+    ctrl.start_recording()
+    assert worker_fail._transcribe_and_submit(b"\x00\x00" * 160) is None
+    assert order == ["llm_unloaded", "stt_fail_run", "stt_fail_unloaded"]
+    assert worker_fail.stop() is True
+
+
 
