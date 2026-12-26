@@ -12,7 +12,8 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import time
-from typing import Any, Dict, List, Optional
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional
 
 SUPPORTED_AX_ROLES = frozenset({
     "AXButton",
@@ -173,6 +174,20 @@ class NativeAXAdapter:
             pass
         return None
 
+    def _select_front_window(self, app_el: ctypes.c_void_p) -> Optional[ctypes.c_void_p]:
+        """Prefers AXFocusedWindow -> AXMainWindow -> AXWindows[0] fallback."""
+        for attr in ("AXFocusedWindow", "AXMainWindow"):
+            win = self._copy_attr(app_el, attr)
+            if win:
+                return win
+        windows = self._copy_children(app_el, "AXWindows")
+        if not windows:
+            return None
+        chosen = windows[0]
+        for extra_w in windows[1:]:
+            self._cf.CFRelease(extra_w)
+        return chosen
+
     def list_ui_controls(
         self,
         app_name: str,
@@ -216,8 +231,8 @@ class NativeAXAdapter:
         seen_ptrs = set()
 
         try:
-            windows = self._copy_children(app_el, "AXWindows")
-            if not windows:
+            front_win = self._select_front_window(app_el)
+            if not front_win:
                 return {
                     "ok": True,
                     "app": app_name,
@@ -227,10 +242,8 @@ class NativeAXAdapter:
                     "limits": {"max_items": limit, "max_depth": depth_lim, "max_visits": visit_lim},
                 }
 
-            # BFS over the front window only; release every retained child deterministically.
-            queue: List[tuple[ctypes.c_void_p, int, str]] = [(windows[0], 0, "AXWindow")]
-            for extra_w in windows[1:]:
-                self._cf.CFRelease(extra_w)
+            # Bounded O(1) BFS queue; release every retained child deterministically.
+            queue: Deque[tuple[ctypes.c_void_p, int, str]] = deque([(front_win, 0, "AXWindow")])
 
             try:
                 while queue:
@@ -239,7 +252,7 @@ class NativeAXAdapter:
                         break
                     if len(controls) >= limit or visited >= visit_lim:
                         break
-                    elem, depth, path = queue.pop(0)
+                    elem, depth, path = queue.popleft()
                     ptr = elem.value
                     try:
                         if ptr in seen_ptrs:
@@ -253,14 +266,20 @@ class NativeAXAdapter:
                         if role in allowed_roles:
                             label = self._read_str_attr(elem, "AXTitle") or self._read_str_attr(elem, "AXDescription")
                             if label and label.lower() not in EXCLUDED_WINDOW_CHROME:
-                                enabled = self._read_bool_attr(elem, "AXEnabled", default=True)
+                                # Fail closed when AXEnabled is absent/unreadable.
+                                enabled = self._read_bool_attr(elem, "AXEnabled", default=False)
                                 controls.append({"label": label, "role": role, "enabled": enabled, "path": path})
                                 if enabled:
                                     elements.append(label)
 
                         if depth < depth_lim and role in SUPPORTED_AX_CONTAINERS:
-                            for child in self._copy_children(elem, "AXChildren"):
-                                queue.append((child, depth + 1, f"{path}/{role}" if depth > 0 else role))
+                            remaining = visit_lim - visited - len(queue)
+                            children = self._copy_children(elem, "AXChildren")
+                            for idx, child in enumerate(children):
+                                if idx < remaining:
+                                    queue.append((child, depth + 1, f"{path}/{role}" if depth > 0 else role))
+                                else:
+                                    self._cf.CFRelease(child)
                     finally:
                         self._cf.CFRelease(elem)
             finally:

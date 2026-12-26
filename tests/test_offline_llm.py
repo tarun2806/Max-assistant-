@@ -525,3 +525,32 @@ def test_semantic_memory_optional_without_chromadb(monkeypatch, tmp_path):
     assert mem.vault is None
     assert mem.unavailable_reason and "chromadb" in mem.unavailable_reason.lower()
     assert mem.query("hello") == []
+
+
+def test_immutable_local_only_ignores_cloud_env_and_blocks_external_image_gen(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    import requests
+    from core.config import LLMMode, load_settings
+    from core.image_gen_adapter import ImageGenAdapter
+    from core.llm_orchestrator import LLMOrchestrator
+    from skills.image_gen_skill import ImageGenSkill
+
+    for bad_mode in ("hybrid", "cloud_only", "HYBRID", "CLOUD_ONLY"):
+        monkeypatch.setenv("MAX_LLM_MODE", bad_mode)
+        settings = load_settings(load_dotenv_file=False)
+        assert settings.llm_mode == LLMMode.LOCAL_ONLY
+        orch = LLMOrchestrator()
+        names = [p["name"] for p in orch.list_providers()]
+        assert "groq" not in names
+
+    mock_get = MagicMock(side_effect=AssertionError("External request forbidden"))
+    monkeypatch.setattr(requests, "get", mock_get)
+    adapter = ImageGenAdapter(output_dir=str(tmp_path / "imgs2"))
+    assert adapter.generate("cat", allow_online=True) is None
+    emitted = []
+    bus = MagicMock()
+    bus.emit = lambda event, payload: emitted.append((event, payload))
+    ImageGenSkill(bus=bus).handle_generate({"prompt": "cat", "allow_online": True, "request_id": "img-2"})
+    mock_get.assert_not_called()
+    assert emitted and emitted[0][1]["error"] == "offline_unavailable"
+

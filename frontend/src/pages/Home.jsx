@@ -92,8 +92,8 @@ const TopBar = memo(({ activeSection, onSelectSection, assistantState, voiceLabe
             {/* Right Status (reflects actual live state, never hardcoded) */}
             <div className="flex items-center gap-4">
                 <div className="flex items-center gap-1.5">
-                    <Wifi size={12} className="text-emerald-500" />
-                    <span className="text-[9px] uppercase text-white/35 font-mono">LOCAL</span>
+                    <Wifi size={12} className={assistantState === 'ERROR' ? 'text-amber-500' : 'text-emerald-500'} />
+                    <span className="text-[9px] uppercase text-white/35 font-mono">LOCAL_ONLY</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                     <div className={`w-1.5 h-1.5 rounded-full ${isActiveVoice ? 'bg-emerald-500' : 'bg-white/30'}`} />
@@ -101,8 +101,8 @@ const TopBar = memo(({ activeSection, onSelectSection, assistantState, voiceLabe
                 </div>
                 <div className="h-4 w-px bg-white/10" />
                 <div className="flex items-center gap-1.5">
-                    <Shield size={12} className="text-[#d4af37]" />
-                    <span className="text-[9px] uppercase text-white/40 font-mono">{assistantState === 'ERROR' ? 'CHECK STATUS' : 'GUARDED'}</span>
+                    <Shield size={12} className={assistantState === 'ERROR' ? 'text-amber-500' : 'text-[#d4af37]'} />
+                    <span className="text-[9px] uppercase text-white/40 font-mono">{assistantState === 'ERROR' ? 'CHECK STATUS' : 'APPROVAL_GATED'}</span>
                 </div>
             </div>
         </nav>
@@ -131,9 +131,15 @@ const CameraFeed = memo(({ videoRef, isActive }) => (
                      <span className="text-[9px] font-mono tracking-widest">SIGNAL_LOST</span>
                  </div>
             )}
-            <div className="absolute top-2 left-2 flex gap-1">
-                <div className="w-1 h-1 bg-red-500 rounded-full animate-pulse" />
-                <span className="text-[6px] font-mono text-white/40 tracking-widest uppercase">REC_00:00:00</span>
+            <div className="absolute top-2 left-2 flex items-center gap-1">
+                {isActive ? (
+                    <>
+                        <div className="w-1.5 h-1.5 bg-red-500 rounded-full animate-pulse" />
+                        <span className="text-[6px] font-mono text-white/70 tracking-widest uppercase">LIVE</span>
+                    </>
+                ) : (
+                    <span className="text-[6px] font-mono text-white/30 tracking-widest uppercase">STANDBY</span>
+                )}
             </div>
             {/* Target overlay */}
             <div className="absolute inset-0 pointer-events-none opacity-20">
@@ -149,7 +155,7 @@ const SystemMetrics = memo(() => {
     return (
         <div className="flex flex-col mb-6">
             
-            <PanelHeader icon={Activity} title="SYSTEM METRICS" rightText="v4.0.2" />
+            <PanelHeader icon={Activity} title="SYSTEM METRICS" rightText="LIVE" />
             <div className="grid grid-cols-2 gap-4">
                 <div className="p-3 bg-white/[0.02] rounded-lg border border-white/5">
                     <div className="flex justify-between items-end mb-2">

@@ -49,14 +49,21 @@ DEFAULT_CORS_ORIGINS: Tuple[str, ...] = (
 
 
 def _parse_llm_mode(raw: str | None) -> LLMMode:
-    if not raw:
+    """Enforces LOCAL_ONLY as an immutable production policy."""
+    if not raw or not raw.strip():
         return LLMMode.LOCAL_ONLY
     normalized = raw.strip().lower()
-    for mode in LLMMode:
-        if mode.value == normalized:
-            return mode
+    if normalized == LLMMode.LOCAL_ONLY.value:
+        return LLMMode.LOCAL_ONLY
+    if normalized in (LLMMode.HYBRID.value, LLMMode.CLOUD_ONLY.value):
+        import logging
+        logging.getLogger("CONFIG").warning(
+            "MAX_LLM_MODE='%s' ignored: MAX enforces immutable local_only inference.",
+            raw,
+        )
+        return LLMMode.LOCAL_ONLY
     raise ConfigError(
-        f"Invalid MAX_LLM_MODE '{raw}'. Expected one of: {', '.join(m.value for m in LLMMode)}."
+        f"Invalid MAX_LLM_MODE '{raw}'. Expected '{LLMMode.LOCAL_ONLY.value}'."
     )
 
 

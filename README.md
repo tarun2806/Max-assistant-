@@ -1,25 +1,32 @@
 # MAX AI - Privacy-First Local AI Assistant
 
 <div align="center">
-  <h3>🧠 Local-First macOS Desktop Assistant with Optional Cloud AI</h3>
+  <h3>Local-Only macOS Personal AI Assistant</h3>
 </div>
 
-**MAX** (formerly Maya) is a next-generation personal AI assistant that runs **entirely on your local machine**.
+**MAX** (formerly Maya) is a local-only macOS personal AI assistant powered by local GGUF inference (`llama-cpp-python`), offline voice (Vosk + faster-whisper + macOS `say`), native Apple Vision OCR, encrypted local SQLite memory, and permission-gated macOS desktop automation.
 
-## 🚀 Quick Access
+## Security & Offline Policy
 
-* **[📖 Project Manual](./docs/PROJECT_MANUAL.md)** - Full conceptual guide and setup.
-* **[🏗️ Architecture](./docs/ARCHITECTURE.md)** - Deep dive into the "Brain/Hands" design.
-* **[🔍 System Audit](./docs/architecture/SYSTEM_AUDIT.md)** - Reality-check on current implementation.
-* **[🛠️ Work Log](./docs/WORK_LOG.md)** - Changelog of engineering updates.
+- **Immutable `LOCAL_ONLY` inference:** No prompts, memory, screenshots, or audio are sent to cloud AI services.
+- **No external image generation:** Outbound image-generation API calls are permanently disabled.
+- **Least-privilege approvals:** Sensitive desktop, file, and control actions require single-use, parameter-bound confirmation tokens.
 
-## ⚡ Fast Start
+## Quick Access
 
-### 1. Run System (Backend + Frontend)
+* **[Project Manual](./docs/PROJECT_MANUAL.md)** - Conceptual guide and setup.
+* **[Architecture](./docs/ARCHITECTURE.md)** - System architecture overview.
+* **[System Audit](./docs/architecture/SYSTEM_AUDIT.md)** - Implementation status.
+* **[Work Log](./docs/WORK_LOG.md)** - Changelog of engineering updates.
+
+## Fast Start
+
+### Run Backend + Frontend (Development)
 
 ```bash
-python3 launcher.py
+python3 backend/main.py
+npm --prefix frontend run dev
 ```
 
 ---
-*Powered by Groq Cloud AI, Python, and React.*
+*Powered by local llama.cpp, Python, FastAPI, React, and macOS Accessibility / Vision.*

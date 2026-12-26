@@ -60,4 +60,4 @@ jobs:
               ast.parse(f.read_text(encoding='utf-8'), filename=str(f))
           print(f'AST OK: {len(files)} files')
           "
-      - run: python3 -B -m pytest tests/ -v --ignore=tests/test_gui_orchestrator.py --ignore=tests/test_ws.py
+      - run: python3 -B -m pytest tests/ -v --ignore=tests/test_gui_orchestrator.py

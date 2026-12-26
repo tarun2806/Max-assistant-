@@ -240,6 +240,15 @@ class ManagedChromeBrowser:
                     self._proc.wait(timeout=1.0)
             self._proc = None
         self.debug_port = None
-        if self._user_data_dir and Path(self._user_data_dir).exists():
-            shutil.rmtree(self._user_data_dir, ignore_errors=True)
+        if self._user_data_dir:
+            profile_dir = Path(self._user_data_dir)
+            # Chrome helper subprocesses may briefly hold files after parent exit on macOS.
+            deadline = time.monotonic() + 3.0
+            while profile_dir.exists() and time.monotonic() < deadline:
+                try:
+                    shutil.rmtree(profile_dir)
+                except OSError:
+                    time.sleep(0.1)
+            if profile_dir.exists():
+                shutil.rmtree(profile_dir, ignore_errors=True)
             self._user_data_dir = None

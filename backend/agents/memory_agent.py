@@ -2,7 +2,7 @@ import json
 import os
 import logging
 from datetime import datetime
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from core.agent_bus import AgentBus
 from core.security_vault import SecureMemoryVault
 
