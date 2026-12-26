@@ -383,8 +383,13 @@ class LocalModelManager:
                 self._last_error = policy["reason"]
                 raise ThermalPressureError(self._last_error)
 
-            # Unload previous model before loading a new one (single primary LLM policy)
+            # Unload previous text model AND any resident VLM (single heavyweight model policy)
             self._unload_locked()
+            try:
+                from core.vision.engine import local_vision_provider
+                local_vision_provider.unload()
+            except Exception as exc:
+                logger.debug("VLM mutual-exclusion unload skipped: %s", type(exc).__name__)
 
             try:
                 if self._loader_fn is not None:

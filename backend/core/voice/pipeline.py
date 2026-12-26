@@ -1,3 +1,4 @@
+from collections import deque
 import logging
 import threading
 import time
@@ -33,6 +34,9 @@ class AudioPipelineWorker:
         stream_factory: Optional[Callable[[], object]] = None,
         unload_llm_fn: Optional[Callable[[], bool]] = None,
         resource_policy_fn: Optional[Callable[[], dict]] = None,
+        input_device_index: Optional[int] = None,
+        wake_cooldown_s: float = 1.5,
+        pre_roll_frames: int = 3,
     ):
         self.controller = controller
         self.wake_engine = wake_engine
@@ -44,6 +48,10 @@ class AudioPipelineWorker:
         self._stream_factory = stream_factory
         self._unload_llm_fn = unload_llm_fn or self._default_unload_llm
         self._resource_policy_fn = resource_policy_fn or self._default_resource_policy
+        self.input_device_index = input_device_index
+        self.wake_cooldown_s = max(0.0, float(wake_cooldown_s))
+        self.pre_roll_frames = max(0, min(10, int(pre_roll_frames)))
+        self._last_wake_ts: float = 0.0
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -75,13 +83,16 @@ class AudioPipelineWorker:
             raise RuntimeError("PyAudio is not installed; microphone capture unavailable.") from exc
         audio = pyaudio.PyAudio()
         try:
-            stream = audio.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=self.sample_rate,
-                input=True,
-                frames_per_buffer=self.chunk_frames,
-            )
+            open_kwargs = {
+                "format": pyaudio.paInt16,
+                "channels": 1,
+                "rate": self.sample_rate,
+                "input": True,
+                "frames_per_buffer": self.chunk_frames,
+            }
+            if self.input_device_index is not None:
+                open_kwargs["input_device_index"] = int(self.input_device_index)
+            stream = audio.open(**open_kwargs)
             self._audio_ctx = audio
             return stream
         except Exception as exc:
@@ -240,12 +251,14 @@ class AudioPipelineWorker:
 
         recording = False
         buffer = bytearray()
+        pre_roll: deque[bytes] = deque(maxlen=self.pre_roll_frames)
 
         try:
             while not self._stop_event.is_set():
                 if self.controller.muted:
                     recording = False
                     buffer.clear()
+                    pre_roll.clear()
                     time.sleep(0.05)
                     continue
 
@@ -255,10 +268,21 @@ class AudioPipelineWorker:
                     continue
 
                 if not recording:
+                    if self.pre_roll_frames > 0:
+                        pre_roll.append(frame)
                     if self.wake_engine.process_frame(frame):
+                        now = time.monotonic()
+                        if self._last_wake_ts > 0.0 and (now - self._last_wake_ts) < self.wake_cooldown_s:
+                            self.wake_engine.reset()
+                            continue
+                        self._last_wake_ts = now
                         self.wake_engine.reset()
                         self.vad.reset()
                         buffer.clear()
+                        for prior in pre_roll:
+                            if len(buffer) + len(prior) <= self.max_recording_bytes:
+                                buffer.extend(prior)
+                        pre_roll.clear()
                         recording = True
                         self.controller.on_wake_detected()
                         self.controller.start_recording()

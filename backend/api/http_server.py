@@ -1,11 +1,14 @@
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import os
 import secrets
+import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status
@@ -20,6 +23,8 @@ from core.kernel_state import SystemState, kernel_state
 logger = logging.getLogger("API_SERVER")
 
 MAX_VOICE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+VOICE_TEMP_PREFIX = "max_voice_req_"
 
 settings = load_settings()
 
@@ -28,8 +33,87 @@ app = FastAPI(title="MAX OS API Gateway")
 # Global System State
 latest_telemetry = {"cpu": 0, "ram": 0, "uptime": "0s", "battery": None}
 agent_registry = {}
-model_status = {"groq": "unknown", "max_core_v4": "unknown"}
+model_status = {"local_llm": "lazy_load", "whisper": "local_lazy_load", "apple_vision": "local"}
 server_loop = None
+
+_shared_llm_lock = threading.Lock()
+_shared_llm_orchestrator = None
+
+
+def _get_shared_llm_orchestrator():
+    """Returns a single shared LLMOrchestrator instance across concurrent API requests."""
+    global _shared_llm_orchestrator
+    with _shared_llm_lock:
+        if _shared_llm_orchestrator is None:
+            from core.llm_orchestrator import LLMOrchestrator
+            _shared_llm_orchestrator = LLMOrchestrator()
+        return _shared_llm_orchestrator
+
+
+_PRINCIPAL_SIGNING_KEY = secrets.token_bytes(32)
+
+
+def issue_principal_token(principal_id: str) -> str:
+    """Issues a server-signed principal identifier independent of the Bearer token."""
+    import re
+    cleaned = (principal_id or "").strip()
+    if not re.match(r"^[A-Za-z0-9._:-]{1,64}$", cleaned):
+        raise ValueError("Invalid principal identifier format.")
+    sig = hmac.new(_PRINCIPAL_SIGNING_KEY, cleaned.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{cleaned}.{sig}"
+
+
+def _resolve_principal_id(request: Request) -> str:
+    """
+    Establishes an authenticated principal identifier WITHOUT trusting arbitrary
+    client-supplied headers. Signed tokens survive Bearer-token rotation; unsigned,
+    forged, or malformed X-Max-Principal headers are rejected with 403.
+    """
+    raw_token = (request.headers.get("x-max-principal") or "").strip()
+    if not raw_token:
+        return "local_authenticated_owner"
+    if "." not in raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unsigned principal header is not trusted.",
+        )
+    principal_id, provided_sig = raw_token.rsplit(".", 1)
+    import re
+    if not re.match(r"^[A-Za-z0-9._:-]{1,64}$", principal_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid principal identifier format.",
+        )
+    expected_sig = hmac.new(_PRINCIPAL_SIGNING_KEY, principal_id.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid principal signature.",
+        )
+    return principal_id
+
+
+def _caller_owner_id(request: Request) -> str:
+    """Returns the authenticated principal established by verify_token."""
+    principal = getattr(getattr(request, "state", None), "principal_id", None)
+    if principal:
+        return str(principal)
+    return _resolve_principal_id(request)
+
+
+def cleanup_stale_voice_temp_files() -> int:
+    """Removes only newly created app-owned voice temp files (never touches legacy temp_voice_*)."""
+    removed = 0
+    if not LOGS_DIR.exists():
+        return 0
+    for entry in LOGS_DIR.glob(f"{VOICE_TEMP_PREFIX}*"):
+        try:
+            if entry.is_file() and not entry.is_symlink():
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 _bridge_initialized = False
 _monatomic_seq_id = 0
@@ -157,6 +241,7 @@ def verify_token(request: Request, credentials: HTTPAuthorizationCredentials = D
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid authentication credentials",
         )
+    request.state.principal_id = _resolve_principal_id(request)
     return True
 
 
@@ -450,19 +535,27 @@ async def vision_camera_status():
 
 
 @app.delete("/vision/camera/session", dependencies=[Depends(verify_token)])
-async def vision_camera_clear_session(session_id: str = Query(default="")):
-    """Immediately purges in-memory visual context for the specified camera session."""
+async def vision_camera_clear_session(request: Request, session_id: str = Query(default="")):
+    """Immediately purges in-memory visual context for the caller-owned camera session."""
     from core.vision.engine import visual_session_memory
 
     sid = (session_id or "").strip()
     if not sid:
         return {"ok": True, "cleared": 0}
-    cleared = visual_session_memory.clear(sid)
+    owner = _caller_owner_id(request)
+    try:
+        cleared = visual_session_memory.clear(sid, owner_id=owner)
+    except PermissionError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to clear this camera session.",
+        )
     return {"ok": True, "cleared": cleared, "session_id": sid}
 
 
 @app.post("/vision/camera/analyze", dependencies=[Depends(verify_token)])
 async def vision_camera_analyze(
+    request: Request,
     image: UploadFile = File(...),
     question: str = Form(default=""),
     request_id: str = Form(default=""),
@@ -496,7 +589,8 @@ async def vision_camera_analyze(
         }
 
     sid = (session_id or "").strip()
-    prior_obs = visual_session_memory.get_recent(sid) if sid else []
+    owner = _caller_owner_id(request)
+    prior_obs = visual_session_memory.get_recent(sid, owner_id=owner) if sid else []
     q = (question or "").strip()
     vlm_status = local_vision_provider.status()
     answer = analysis["summary"]
@@ -531,11 +625,9 @@ async def vision_camera_analyze(
             _re.I,
         ))
         if q and not is_generic:
-            # Fallback: local offline Qwen2.5 1.5B using Apple Vision detections.
+            # Fallback: shared local offline text model using Apple Vision detections.
             try:
-                from core.llm_orchestrator import LLMOrchestrator
-                from core.model_provider import ModelRequest
-                orch = LLMOrchestrator()
+                orch = _get_shared_llm_orchestrator()
                 labels_str = ", ".join(
                     f"{item['label']} ({int(item['confidence'] * 100)}%)"
                     for item in analysis["labels"]
@@ -558,15 +650,26 @@ async def vision_camera_analyze(
                     f"User's question: {q}\n"
                     f"Answer concisely in 1-3 sentences based only on what the camera detected above. Be honest if a detail isn't clearly identifiable from the labels/text."
                 )
-                res = await orch.generate(ModelRequest(prompt=vision_ctx, max_tokens=160, temperature=0.3))
-                if res and res.text and res.text.strip():
-                    answer = res.text.strip()
+                llm_text = await asyncio.wait_for(
+                    orch.generate(
+                        prompt=vision_ctx,
+                        timeout_s=20.0,
+                        session_id=sid or None,
+                    ),
+                    timeout=22.0,
+                )
+                if isinstance(llm_text, str) and llm_text.strip():
+                    answer = llm_text.strip()
+                    used_engine = "apple_vision+local_llm"
+            except asyncio.TimeoutError:
+                logger.warning("Local camera Q&A timed out; returning Apple Vision summary.")
+                answer = f"{analysis['summary']} (Local Q&A timed out, so showing direct visual detections.)"
             except Exception as exc:
                 logger.warning("Local camera Q&A fell back to Apple Vision summary: %s", type(exc).__name__)
                 answer = f"{analysis['summary']} (Local Q&A model unavailable, so showing direct visual detections.)"
 
     if sid:
-        visual_session_memory.record(sid, analysis)
+        visual_session_memory.record(sid, analysis, owner_id=owner)
 
     # Emit through the standard completion bus so Transcript + TTS stay synchronized.
     rid = request_id or f"cam_{uuid.uuid4().hex[:10]}"
@@ -1205,7 +1308,7 @@ async def tasks_cancel(task_id: str, req: Optional[TaskCancelRequest] = None):
 
 @app.post("/voice-input", dependencies=[Depends(verify_token)])
 async def receive_voice(file: UploadFile = File(...)):
-    """Slow-path audio upload with size limit and anchored storage path."""
+    """Slow-path audio upload with size limit, secure temp file (0o600), and guaranteed cleanup signal."""
     content = await file.read(MAX_VOICE_UPLOAD_BYTES + 1)
     if len(content) > MAX_VOICE_UPLOAD_BYTES:
         raise HTTPException(
@@ -1214,24 +1317,43 @@ async def receive_voice(file: UploadFile = File(...)):
         )
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    temp_path = LOGS_DIR / f"temp_voice_{os.urandom(8).hex()}.webm"
-    with open(temp_path, "wb") as f:
-        f.write(content)
+    fd, temp_name = tempfile.mkstemp(prefix=VOICE_TEMP_PREFIX, suffix=".webm", dir=str(LOGS_DIR))
+    temp_path = temp_name
+    try:
+        try:
+            os.chmod(temp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
 
-    logger.info("API: Queued audio for background archival (bytes=%d).", len(content))
+    logger.info("API: Queued audio for transient processing (bytes=%d).", len(content))
 
-    bus.emit(
-        "AUDIO_INPUT",
-        {"path": str(temp_path), "context": {"purpose": "archival"}},
-        sender="api_gate",
-    )
+    try:
+        bus.emit(
+            "AUDIO_INPUT",
+            {"path": temp_path, "context": {"purpose": "archival"}, "cleanup_after": True},
+            sender="api_gate",
+        )
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
 
-    return {"status": "queued", "message": "Audio ingested for memory."}
+    return {"status": "queued", "message": "Audio queued for transient local processing."}
 
 
 @app.get("/health", dependencies=[Depends(verify_token)])
 async def health_check():
-    """Authenticated system vitals."""
+    """Authenticated system vitals (strict local-only model reporting)."""
     mem_size = 0
     long_term_path = MEMORY_DIR / "long_term.json"
     try:
@@ -1240,9 +1362,11 @@ async def health_check():
     except OSError:
         pass
 
-    current_settings = load_settings(load_dotenv_file=False)
+    from core.llm_engine.model_manager import get_local_model_manager
+    llm_info = get_local_model_manager().status()
     models = {
-        "groq": "configured" if current_settings.has_groq_key() else "missing_key",
+        "local_llm": "loaded" if llm_info.get("model_loaded") else ("available" if llm_info.get("model_installed") else "uninstalled"),
+        "local_only": True,
         "whisper": "local-lazy-load",
     }
 

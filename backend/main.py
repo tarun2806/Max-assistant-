@@ -542,9 +542,27 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
 
+    def _unload_local_vlm():
+        try:
+            from core.vision.engine import camera_ownership, local_vision_provider, visual_session_memory
+            local_vision_provider.unload()
+            visual_session_memory.clear_all()
+            camera_ownership.force_release()
+        except Exception:
+            pass
+
+    def _cleanup_new_voice_temps():
+        try:
+            from api.http_server import cleanup_stale_voice_temp_files
+            cleanup_stale_voice_temp_files()
+        except Exception:
+            pass
+
     lifecycle.registry.register("local_model_manager", object(), cleanup=_unload_local_llm, owner="kernel")
+    lifecycle.registry.register("local_vision_provider", object(), cleanup=_unload_local_vlm, owner="kernel")
     lifecycle.registry.register("screen_recorder", object(), cleanup=_cleanup_screen_recorder, owner="kernel")
     lifecycle.registry.register("vision_ocr_cache", object(), cleanup=_clear_ocr_caches, owner="kernel")
+    lifecycle.registry.register("voice_temp_cleanup", object(), cleanup=_cleanup_new_voice_temps, owner="kernel")
     lifecycle.start_boot(initialize_swarm)
 
     yield

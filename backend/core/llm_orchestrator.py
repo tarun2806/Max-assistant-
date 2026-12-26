@@ -2,8 +2,6 @@ import logging
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from core.config import LLMMode, load_settings
-from core.llm_engine.groq_client import GroqClient
-from core.llm_engine.groq_provider import GroqProvider
 from core.llm_engine.llama_cpp_provider import LlamaCppProvider
 from core.llm_engine.local_brain import MaxBrain
 from core.llm_engine.ollama_provider import OllamaProvider
@@ -35,7 +33,7 @@ class LLMOrchestrator:
         default_provider: Optional[str] = None,
         fallback_provider: Optional[str] = None,
         router: Optional[ModelRouter] = None,
-        groq_client: Optional[GroqClient] = None,
+        groq_client: Optional[Any] = None,
         ollama_provider: Optional[OllamaProvider] = None,
         llama_cpp_provider: Optional[LlamaCppProvider] = None,
     ):
@@ -45,7 +43,6 @@ class LLMOrchestrator:
 
         if router is not None:
             self.router = router
-            self.groq = groq_client if groq_client is not None else GroqClient()
         else:
             default_name = default_provider or settings.default_provider
             fallback_name = fallback_provider if fallback_provider is not None else settings.fallback_provider
@@ -56,10 +53,9 @@ class LLMOrchestrator:
             )
             self.llama_cpp = llama_cpp_provider if llama_cpp_provider is not None else LlamaCppProvider()
             self.ollama = ollama_provider if ollama_provider is not None else OllamaProvider()
-            self.groq = groq_client if groq_client is not None else GroqClient(api_key=settings.groq_api_key)
             self.router.register(self.llama_cpp)
             self.router.register(self.ollama)
-            # Immutable offline-only production architecture: never register cloud providers.
+            # Immutable offline-only production architecture: never instantiate or register cloud providers.
 
         logger.info("LLMOrchestrator online (mode=%s).", self.llm_mode.value)
 

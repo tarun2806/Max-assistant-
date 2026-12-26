@@ -265,3 +265,115 @@ def test_e2e_structured_reasoning_to_task_engine_and_approval_gate(tmp_path, mon
     stream_calls.clear()
     asyncio.run(agent._think({"text": "explain recursion simply", "request_id": "e5", "session_id": "s1"}))
     assert len(gen_calls) == 0 and len(stream_calls) == 1
+
+
+def test_phase2_informal_intent_understanding():
+    from core.intent import IntentCategory, IntentClassifier
+
+    clf = IntentClassifier()
+
+    browser = clf.classify_sync("Can you open my browser?")
+    assert browser.category == IntentCategory.COMPUTER_CONTROL
+    assert browser.parameters["app_name"] == "Safari"
+
+    vague = clf.classify_sync("I need to search something")
+    assert vague.category == IntentCategory.CLARIFICATION_REQUIRED
+    assert vague.needs_clarification is True
+    assert vague.clarification_prompt
+
+    recall = clf.classify_sync("What were we discussing earlier?")
+    assert recall.category == IntentCategory.FOLLOW_UP
+
+    cont = clf.classify_sync("Continue what you were doing")
+    assert cont.category == IntentCategory.FOLLOW_UP
+
+
+def test_phase2_conversation_context_reference_resolution_and_isolation():
+    from core.conversation_context import ConversationContextStore
+
+    store = ConversationContextStore(max_messages=6)
+    store.update_references(
+        "sess-1",
+        last_app="Google Chrome",
+        last_file="/tmp/notes.md",
+        last_topic="Java Streams",
+        last_task_id="task_abc",
+        last_options=["Result A", "Result B", "Result C"],
+    )
+
+    assert store.resolve_reference("sess-1", "open it") == {"kind": "app", "value": "Google Chrome"}
+    assert store.resolve_reference("sess-1", "summarize that file") == {"kind": "file", "value": "/tmp/notes.md"}
+    assert store.resolve_reference("sess-1", "continue where we stopped") == {"kind": "task", "value": "task_abc"}
+    assert store.resolve_reference("sess-1", "what about the second option?") == {"kind": "option", "value": "Result B"}
+    assert store.resolve_reference("sess-1", "explain that more simply") == {"kind": "topic", "value": "Java Streams"}
+
+    # Strict session isolation: another session sees nothing
+    assert store.resolve_reference("sess-2", "open it") is None
+    assert store.get_references("sess-2") == {}
+
+    # Missing/malformed session IDs rejected
+    assert store.update_references("", last_app="Finder") is False
+    assert store.update_references("../bad", last_app="Finder") is False
+
+    # Clear removes both history and references
+    store.append_turn("sess-1", "user", "hello")
+    assert store.clear_session("sess-1") is True
+    assert store.get_references("sess-1") == {}
+    assert store.get_context("sess-1") == []
+
+
+def test_phase2_validate_task_plan_enforces_registry_and_approval():
+    from core.permissions import RiskLevel
+    from core.structured_reasoning import StructuredReasoningError, validate_task_plan
+    from core.tasks.models import ToolSpec
+    from core.tasks.registry import ToolRegistry
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec(
+        tool_id="fs.read_file",
+        description="Read file",
+        input_schema={"path": str},
+        output_schema={},
+        risk_level=RiskLevel.READ_ONLY,
+        requires_approval=False,
+        reversible=True,
+        idempotent=True,
+        handler=lambda p: {"ok": True},
+    ))
+    reg.register(ToolSpec(
+        tool_id="fs.delete_file",
+        description="Delete file",
+        input_schema={"path": str},
+        output_schema={},
+        risk_level=RiskLevel.CRITICAL,
+        requires_approval=True,
+        reversible=False,
+        idempotent=False,
+        handler=lambda p: {"ok": True},
+    ))
+
+    # Valid plan: model cannot waive approval on CRITICAL tool
+    plan = validate_task_plan(
+        {
+            "goal": "Read and delete temporary note",
+            "steps": [
+                {"step_id": "s1", "description": "Read", "tool_id": "fs.read_file", "params": {"path": "/tmp/a.txt"}},
+                {"step_id": "s2", "description": "Delete", "tool_id": "fs.delete_file", "params": {"path": "/tmp/a.txt"}, "requires_approval": False},
+            ],
+        },
+        reg,
+    )
+    assert plan.steps[0].requires_approval is False
+    assert plan.steps[1].requires_approval is True
+
+    # Unknown tool rejected
+    with pytest.raises(StructuredReasoningError, match="Unknown tool"):
+        validate_task_plan({"goal": "x", "steps": [{"tool_id": "bash.exec", "params": {}}]}, reg)
+
+    # Schema-invalid params rejected
+    with pytest.raises(StructuredReasoningError, match="Invalid parameters"):
+        validate_task_plan({"goal": "x", "steps": [{"tool_id": "fs.read_file", "params": {}}]}, reg)
+
+    # Shell injection rejected
+    with pytest.raises(StructuredReasoningError, match="shell-like"):
+        validate_task_plan({"goal": "x", "steps": [{"tool_id": "fs.read_file", "params": {"path": "/tmp/a; rm -rf /"}}]}, reg)

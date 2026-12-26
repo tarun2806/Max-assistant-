@@ -744,3 +744,41 @@ def test_tts_stream_chunk_recovers_after_interrupt():
             time.sleep(0.01)
         assert len(started) == 2
         threads[1].join(timeout=2.0)
+
+
+def test_phase3_wake_cooldown_and_barge_in_from_speaking():
+    from unittest.mock import MagicMock
+    from core.voice.pipeline import AudioPipelineWorker
+    from core.voice.session import VoiceSessionController, VoiceState
+
+    bus = MagicMock()
+    ctrl = VoiceSessionController(bus, session_id="voice-phase3")
+    ctrl.transition(VoiceState.WAKE_LISTENING)
+    ctrl.transition(VoiceState.ACTIVATED)
+    ctrl.transition(VoiceState.RECORDING)
+    ctrl.transition(VoiceState.TRANSCRIBING)
+    ctrl.transition(VoiceState.THINKING)
+    ctrl.transition(VoiceState.SPEAKING)
+
+    # Wake word while SPEAKING triggers barge-in -> INTERRUPTED -> RECORDING
+    assert ctrl.on_wake_detected() == VoiceState.INTERRUPTED
+    emitted_events = [c[0][0] for c in bus.emit.call_args_list]
+    assert "STOP_OUTPUT" in emitted_events
+    assert "STOP_LISTENER" in emitted_events
+    assert ctrl.start_recording() == VoiceState.RECORDING
+
+    # Cooldown and pre-roll parameters are configurable on AudioPipelineWorker
+    wake = MagicMock()
+    wake.status.return_value = MagicMock(available=True, reason="ok")
+    stt = MagicMock()
+    worker = AudioPipelineWorker(
+        controller=ctrl,
+        wake_engine=wake,
+        stt_engine=stt,
+        input_device_index=2,
+        wake_cooldown_s=2.0,
+        pre_roll_frames=4,
+    )
+    assert worker.input_device_index == 2
+    assert worker.wake_cooldown_s == 2.0
+    assert worker.pre_roll_frames == 4

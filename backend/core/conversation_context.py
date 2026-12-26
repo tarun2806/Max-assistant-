@@ -3,7 +3,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from typing import Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
@@ -35,6 +35,7 @@ class ConversationContextStore:
         self.max_chars_per_message = max(100, int(max_chars_per_message))
         self._lock = threading.Lock()
         self._sessions: Dict[str, tuple[float, Deque[Dict[str, str]]]] = {}
+        self._refs: Dict[str, Dict[str, Any]] = {}
 
     @staticmethod
     def is_valid_session_id(session_id: Optional[str]) -> bool:
@@ -64,6 +65,7 @@ class ConversationContextStore:
         expired = [sid for sid, (last_ts, _) in self._sessions.items() if (now - last_ts) > self.ttl_s]
         for sid in expired:
             self._sessions.pop(sid, None)
+            self._refs.pop(sid, None)
 
     def append_turn(self, session_id: Optional[str], role: str, content: str) -> None:
         """Appends a bounded turn to a valid session. Ignores missing/malformed IDs."""
@@ -102,16 +104,108 @@ class ConversationContextStore:
         return [dict(m) for m in items]
 
     def clear_session(self, session_id: Optional[str]) -> bool:
-        """Removes all short-term context for a single valid session."""
+        """Removes all short-term context and references for a single valid session."""
         sid = self._validate_session(session_id)
         if sid is None:
             return False
         with self._lock:
+            self._refs.pop(sid, None)
             return self._sessions.pop(sid, None) is not None
 
     def clear_all(self) -> None:
         with self._lock:
             self._sessions.clear()
+            self._refs.clear()
+
+    def update_references(
+        self,
+        session_id: Optional[str],
+        *,
+        last_app: Optional[str] = None,
+        last_file: Optional[str] = None,
+        last_topic: Optional[str] = None,
+        last_task_id: Optional[str] = None,
+        last_options: Optional[List[str]] = None,
+    ) -> bool:
+        """Updates session-isolated structured referents for follow-up resolution."""
+        sid = self._validate_session(session_id)
+        if sid is None:
+            return False
+        now = time.time()
+        with self._lock:
+            self._expire_locked(now)
+            refs = self._refs.setdefault(sid, {})
+            if last_app:
+                refs["last_app"] = str(last_app).strip()[:80]
+            if last_file:
+                refs["last_file"] = str(last_file).strip()[:260]
+            if last_topic:
+                refs["last_topic"] = str(last_topic).strip()[:200]
+            if last_task_id:
+                refs["last_task_id"] = str(last_task_id).strip()[:80]
+            if last_options is not None:
+                refs["last_options"] = [str(o).strip()[:160] for o in list(last_options)[:10] if str(o).strip()]
+            if sid not in self._sessions:
+                self._sessions[sid] = (now, deque(maxlen=self.max_messages))
+            else:
+                _, hist = self._sessions[sid]
+                self._sessions[sid] = (now, hist)
+        return True
+
+    def get_references(self, session_id: Optional[str]) -> Dict[str, Any]:
+        """Returns a copy of structured referents for a valid session."""
+        sid = self._validate_session(session_id)
+        if sid is None:
+            return {}
+        now = time.time()
+        with self._lock:
+            self._expire_locked(now)
+            refs = self._refs.get(sid)
+            if not refs:
+                return {}
+            out = dict(refs)
+            if "last_options" in out:
+                out["last_options"] = list(out["last_options"])
+            return out
+
+    def resolve_reference(self, session_id: Optional[str], text: str) -> Optional[Dict[str, str]]:
+        """
+        Deterministically resolves anaphoric follow-ups using only the caller's session state.
+        Returns {'kind': ..., 'value': ...} when unambiguous, else None.
+        """
+        refs = self.get_references(session_id)
+        if not refs or not text:
+            return None
+        low = text.strip().lower()
+
+        if re.match(r"^(?:open|close|quit|launch)\s+(?:it|that|the previous app(?:lication)?)\s*[.?!]*$", low):
+            if refs.get("last_app"):
+                return {"kind": "app", "value": refs["last_app"]}
+            return None
+
+        if re.match(r"^(?:read|open|summarize|inspect)\s+(?:that|this|the)\s+(?:file|document)\s*[.?!]*$", low):
+            if refs.get("last_file"):
+                return {"kind": "file", "value": refs["last_file"]}
+            return None
+
+        if re.match(r"^continue(?:\s+(?:where we stopped|what you were doing))?\s*[.?!]*$", low):
+            if refs.get("last_task_id"):
+                return {"kind": "task", "value": refs["last_task_id"]}
+            return None
+
+        opt_match = re.search(r"\b(?:first|1st|second|2nd|third|3rd|fourth|4th)\s+(?:option|result|one)\b", low)
+        if opt_match and refs.get("last_options"):
+            word = opt_match.group(0).split()[0]
+            idx_map = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3}
+            idx = idx_map.get(word, -1)
+            opts = refs["last_options"]
+            if 0 <= idx < len(opts):
+                return {"kind": "option", "value": opts[idx]}
+
+        if re.match(r"^(?:explain|describe)\s+that(?:\s+more\s+simply)?\s*[.?!]*$", low):
+            if refs.get("last_topic"):
+                return {"kind": "topic", "value": refs["last_topic"]}
+        return None
 
     def session_count(self) -> int:
         with self._lock:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 ALLOWED_INTENTS = frozenset({
     "chat",
@@ -277,4 +277,87 @@ def map_proposal_to_task_step(
         return {"step_id": step_id, "tool_id": "memory.search", "params": {"query": target}, "description": f"Search memory for {target}"}, None
 
     return None, (proposal.explanation or "Please clarify which action and target you would like me to perform.")
+
+
+@dataclass(frozen=True)
+class PlannedStep:
+    step_id: str
+    description: str
+    tool_id: Optional[str] = None
+    parameters: Dict[str, Any] = field(default_factory=dict)
+    depends_on: List[str] = field(default_factory=list)
+    requires_approval: bool = False
+
+
+@dataclass(frozen=True)
+class TaskPlan:
+    goal: str
+    steps: List[PlannedStep]
+
+
+def validate_task_plan(data: Dict[str, Any], registry: Any) -> TaskPlan:
+    """
+    Validates a structured multi-step TaskPlan strictly against ToolRegistry:
+    - Rejects unknown tools and schema-invalid parameters.
+    - Rejects shell-injection patterns in parameters.
+    - Forces requires_approval=True for tools marked requires_approval or HIGH/CRITICAL risk.
+    """
+    if not isinstance(data, dict):
+        raise StructuredReasoningError("Task plan must be a JSON object.")
+    goal = str(data.get("goal") or "").strip()[:300]
+    if not goal:
+        raise StructuredReasoningError("Task plan requires a non-empty 'goal'.")
+    raw_steps = data.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise StructuredReasoningError("Task plan requires a non-empty 'steps' list.")
+    if len(raw_steps) > 12:
+        raise StructuredReasoningError("Task plan exceeds maximum of 12 steps.")
+
+    from core.permissions import RiskLevel
+
+    validated: List[PlannedStep] = []
+    seen_ids = set()
+    for idx, item in enumerate(raw_steps, start=1):
+        if not isinstance(item, dict):
+            raise StructuredReasoningError(f"Step {idx} must be an object.")
+        step_id = str(item.get("step_id") or f"s{idx}").strip()
+        if not step_id or step_id in seen_ids:
+            raise StructuredReasoningError(f"Duplicate or empty step_id '{step_id}'.")
+        seen_ids.add(step_id)
+
+        desc = str(item.get("description") or "").strip()[:240]
+        tool_id = item.get("tool_id") or item.get("tool_name")
+        params = item.get("parameters") or item.get("params") or {}
+        if not isinstance(params, dict):
+            raise StructuredReasoningError(f"Step '{step_id}' parameters must be an object.")
+        if _contains_shell_injection(params):
+            raise StructuredReasoningError(f"Rejected unsafe shell-like parameter in step '{step_id}'.")
+
+        deps = [str(d).strip() for d in (item.get("depends_on") or []) if str(d).strip()]
+        model_approval = bool(item.get("requires_approval", False))
+        requires_approval = model_approval
+
+        if tool_id is not None:
+            tool_id = str(tool_id).strip()
+            spec = registry.get(tool_id)
+            if spec is None:
+                raise StructuredReasoningError(f"Unknown tool '{tool_id}' in step '{step_id}'.")
+            ok, err = registry.validate_params(tool_id, params)
+            if not ok:
+                raise StructuredReasoningError(f"Invalid parameters for '{tool_id}': {err}")
+            if spec.requires_approval or spec.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL):
+                requires_approval = True
+
+        validated.append(
+            PlannedStep(
+                step_id=step_id,
+                description=desc or (tool_id or "step"),
+                tool_id=tool_id,
+                parameters=dict(params),
+                depends_on=deps,
+                requires_approval=requires_approval,
+            )
+        )
+
+    return TaskPlan(goal=goal, steps=validated)
 

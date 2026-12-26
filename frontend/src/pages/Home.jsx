@@ -497,6 +497,8 @@ const Home = () => {
     const streamBuffer = useRef({});
     const streamRaf = useRef(null);
     const videoRef = useRef(null);
+    const cameraCanvasRef = useRef(null);
+    const cameraStreamRef = useRef(null);
     const scrollRef = useRef(null);
     const recognitionRef = useRef(null);
     const keepListeningRef = useRef(false);
@@ -545,8 +547,23 @@ const Home = () => {
     }, [messages]);
 
     useEffect(() => {
+        cameraStreamRef.current = cameraStream;
         if (isCameraActive && videoRef.current && cameraStream) videoRef.current.srcObject = cameraStream;
     }, [isCameraActive, cameraStream]);
+
+    useEffect(() => {
+        const videoEl = videoRef.current;
+        return () => {
+            const stream = cameraStreamRef.current;
+            cameraStreamRef.current = null;
+            if (stream) {
+                for (const track of stream.getTracks()) {
+                    if (track.readyState !== 'ended') track.stop();
+                }
+            }
+            if (videoEl) videoEl.srcObject = null;
+        };
+    }, []);
 
     useEffect(() => {
         const timer = setTimeout(() => setIsBooting(false), 3000);
@@ -597,14 +614,16 @@ const Home = () => {
         cameraInspectingRef.current = true;
         setCameraInspecting(true);
         try {
-            const canvas = document.createElement('canvas');
+            const canvas = cameraCanvasRef.current || document.createElement('canvas');
+            cameraCanvasRef.current = canvas;
             const maxDim = mode === 'follow' ? 640 : 960;
-            const scale = Math.min(1, maxDim / video.videoWidth);
+            const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
             canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
             canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-            const ctx = canvas.getContext('2d');
+            const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: false });
+            if (!ctx) throw new Error('canvas_unavailable');
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+            const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.80));
             if (!blob) throw new Error('snapshot_failed');
 
             const form = new FormData();
@@ -763,8 +782,22 @@ const Home = () => {
                 captureAndAnalyzeCamera(payload?.question || '', resId || '');
                 break;
             case 'UI_CAMERA_CONTROL':
-                if (payload.action === 'on' && !isCameraActive) navigator.mediaDevices.getUserMedia({ video: { width: 1920, height: 1080 } }).then(s => { setCameraStream(s); setIsCameraActive(true); }).catch(console.error);
-                else if (payload.action === 'off' && isCameraActive) { if (cameraStream) cameraStream.getTracks().forEach(t => t.stop()); setCameraStream(null); setIsCameraActive(false); }
+                if (payload.action === 'on' && !isCameraActive) navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 960 }, height: { ideal: 540 } } }).then(s => { setCameraStream(s); setIsCameraActive(true); }).catch(console.error);
+                else if (payload.action === 'off' && isCameraActive) {
+                    setFollowMeActive(false);
+                    setCameraVlmBadge('');
+                    lastMotionFrameRef.current = null;
+                    if (cameraStream) cameraStream.getTracks().forEach(t => t.stop());
+                    if (videoRef.current) videoRef.current.srcObject = null;
+                    setCameraStream(null);
+                    setIsCameraActive(false);
+                    if (sessionIdRef.current) {
+                        axios.delete(`${API_BASE_URL}/vision/camera/session`, {
+                            params: { session_id: sessionIdRef.current },
+                            timeout: 3000,
+                        }).catch(() => {});
+                    }
+                }
                 break;
         }
     }, [updateKernelState, updateTelemetry, updateAudioLevel, bufferStreamChunk, applyWsVoiceState, isCameraActive, cameraStream, captureAndAnalyzeCamera]);
@@ -775,6 +808,7 @@ const Home = () => {
             setCameraVlmBadge('');
             lastMotionFrameRef.current = null;
             if (cameraStream) cameraStream.getTracks().forEach(t => t.stop());
+            if (videoRef.current) videoRef.current.srcObject = null;
             setCameraStream(null); setIsCameraActive(false);
             if (sessionIdRef.current) {
                 axios.delete(`${API_BASE_URL}/vision/camera/session`, {
@@ -784,7 +818,7 @@ const Home = () => {
             }
         } else {
             try {
-                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1920, height: 1080 } });
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 960 }, height: { ideal: 540 } } });
                 setCameraStream(stream);
                 setIsCameraActive(true);
                 axios.get(`${API_BASE_URL}/vision/camera/status`, { timeout: 4000 })

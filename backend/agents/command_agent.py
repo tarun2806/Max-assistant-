@@ -1,5 +1,8 @@
+from collections import OrderedDict
 import logging
 import subprocess
+import threading
+import time
 from typing import Dict, Any
 from core.agent_bus import AgentBus
 from core.security_manager import SecurityManager
@@ -11,10 +14,13 @@ logger = logging.getLogger("COMMAND_AGENT")
 class CommandAgent:
     """
     MAX OS v4.0 Command Agent (Motor Cortex)
-    Responsibility: OS-level execution (Apps, Files) with status reporting.
+    Responsibility: OS-level execution (Apps, Files) delegated through AutonomousTaskEngine.
     """
     def __init__(self, bus: AgentBus):
         self.bus = bus
+        self._dedup_lock = threading.Lock()
+        self._seen_open_request_ids: OrderedDict[str, float] = OrderedDict()
+        self._max_seen_requests = 256
         self.bus.subscribe("EXECUTE_COMMAND_AGENT", self.handle_task)
         self.bus.subscribe("OPEN_APP_REQUEST", self.handle_open)
         self.bus.subscribe("OPEN_APP", self.handle_open_reflex)
@@ -106,6 +112,20 @@ class CommandAgent:
         
         app_name = payload.get("app", "").strip()
         if not app_name: return "No app name provided."
+
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="command_agent",
+                action="open_app",
+                risk_level=RiskLevel.MEDIUM,
+                target=app_name,
+                session_id=str(payload.get("session_id") or ""),
+                params={"app": app_name},
+            )
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            return f"Opening '{app_name}' denied by permission policy."
         
         # 🧠 App Intuition Mapping
         APP_MAP = {
@@ -161,12 +181,41 @@ class CommandAgent:
         if lowered in ("screenshot", "screen shot", "a screenshot"):
             return self._take_screenshot()
 
+        # Deduplicate repeated OPEN_APP event delivery for identical request_id
+        req_id = payload.get("request_id")
+        if req_id:
+            rid = str(req_id)
+            with self._dedup_lock:
+                if rid in self._seen_open_request_ids:
+                    logger.info("CommandAgent: Dropping duplicate OPEN_APP request_id=%s.", rid)
+                    return f"Duplicate launch request '{rid}' ignored."
+                self._seen_open_request_ids[rid] = time.time()
+                while len(self._seen_open_request_ids) > self._max_seen_requests:
+                    self._seen_open_request_ids.popitem(last=False)
+
+        # Authoritative execution path: delegate app launch to AutonomousTaskEngine
         try:
-            logger.info(f"🚀 CommandAgent: Launching -> {target_app}")
-            from core.platform.macos import MacOSAdapter
-            if MacOSAdapter().open_application(target_app):
+            logger.info(f"🚀 CommandAgent: Submitting app.launch via AutonomousTaskEngine -> {target_app}")
+            from core.tasks import get_task_engine
+            from core.tasks.models import TaskStep
+
+            task_sid = str(payload.get("session_id") or "")
+            step = TaskStep(
+                step_id="s1",
+                tool_id="app.launch",
+                params={"app_name": target_app},
+                description=f"Launch {target_app}",
+                max_retries=0,
+            )
+            engine = get_task_engine()
+            rec = engine.plan_request(f"open {target_app}", session_id=task_sid, explicit_steps=[step])
+            if rec.status.value == "pending":
+                rec = engine.run_task(rec.task_id, session_id=task_sid)
+            if rec.status.value == "completed":
                 return f"Successfully opened {target_app}"
-            return f"Could not find or open application '{target_app}'."
+            if rec.status.value == "awaiting_approval":
+                return f"Approval required before opening '{target_app}' (task {rec.task_id})."
+            return rec.final_summary or f"Could not find or open application '{target_app}'."
         except Exception as e:
             return f"Error opening '{target_app}': {type(e).__name__}"
 
@@ -297,6 +346,13 @@ class CommandAgent:
                 target=f"{app_name}:{contact}:{mode}:{msg_digest}",
                 session_id=str(payload.get("session_id") or ""),
                 requires_confirmation=True,
+                params={
+                    "app_name": app_name,
+                    "contact": contact,
+                    "message": message,
+                    "type_only": type_only,
+                    "auto_send": auto_send,
+                },
             ),
             confirmation_token=payload.get("confirmation_token"),
         )
@@ -309,154 +365,41 @@ class CommandAgent:
             }, sender="command_agent")
             return
 
-        def _as_escape(s: str) -> str:
-            return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
-
-        def _click_point(x: int, y: int) -> None:
-            try:
-                import Quartz
-                for ev_type in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
-                    ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (float(x), float(y)), Quartz.kCGMouseButtonLeft)
-                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-            except Exception as exc:
-                logger.warning("Quartz click skipped: %s", type(exc).__name__)
-
-        # Follow-up turn: chat is already open, focus app, type message, and send if auto_send
-        if type_only and message:
-            esc_app = _as_escape(app_name)
-            esc_message = _as_escape(message)
-            send_block = '  delay 0.25\n  key code 36\n' if auto_send else ''
-            type_script = (
-                f'tell application "{esc_app}" to activate\n'
-                'delay 0.35\n'
-                'tell application "System Events"\n'
-                f'  keystroke "{esc_message}"\n'
-                f'{send_block}'
-                'end tell'
-            )
-            try:
-                res = subprocess.run(
-                    ["osascript", "-e", type_script],
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                if res.returncode == 0:
-                    if auto_send:
-                        reply = f"Sent '{message}' to '{contact}' in {app_name}."
-                    else:
-                        reply = f"Typed your message in {app_name} for '{contact}' (press Return to send)."
-                else:
-                    reply = f"Could not type in {app_name}. Check Accessibility permissions for MAX."
-            except Exception as exc:
-                reply = f"Could not type in {app_name} ({type(exc).__name__})."
-            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-                "text": reply,
-                "request_id": request_id,
-            }, sender="command_agent")
-            return
-
-        if not contact:
-            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-                "text": "Who would you like to message, Sir?",
-                "request_id": request_id,
-            }, sender="command_agent")
-            return
-
-        from core.platform.macos import MacOSAdapter
-        if not MacOSAdapter().open_application(app_name):
-            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-                "text": f"Could not open {app_name}. Make sure it is installed.",
-                "request_id": request_id,
-            }, sender="command_agent")
-            return
-
-        esc_app = _as_escape(app_name)
-        esc_contact = _as_escape(contact)
-        esc_message = _as_escape(message)
-
-        search_script = (
-            f'tell application "{esc_app}" to activate\n'
-            'delay 0.6\n'
-            'tell application "System Events"\n'
-            '  keystroke "f" using command down\n'
-            '  delay 0.35\n'
-            '  keystroke "a" using command down\n'
-            f'  keystroke "{esc_contact}"\n'
-            '  delay 1.0\n'
-            'end tell'
+        # Blind keystroke / coordinate automation is disabled for safety.
+        # Verified Accessibility recipient discovery and message submission are deferred to Phase 7.
+        logger.warning(
+            "CommandAgent: Blocked blind messaging automation for app='%s' (verified AX target unavailable).",
+            app_name,
         )
-        try:
-            res = subprocess.run(
-                ["osascript", "-e", search_script],
-                shell=False,
-                capture_output=True,
-                text=True,
-                timeout=12,
-            )
-            if res.returncode != 0:
-                err_txt = (res.stderr or "automation permission required").strip()[:120]
-                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-                    "text": f"Opened {app_name}, but could not search for '{contact}' automatically ({err_txt}).",
-                    "request_id": request_id,
-                }, sender="command_agent")
-                return
-
-            # Open the first matching chat result:
-            # WhatsApp macOS 2.26.x traps Down/Return inside the search field, so click the first row under Chats.
-            if app_name.lower() == "whatsapp":
-                pos_res = subprocess.run(
-                    ["osascript", "-e", 'tell application "System Events" to tell process "WhatsApp" to get position of window 1'],
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                coords = (pos_res.stdout or "").strip().split(",")
-                if len(coords) == 2:
-                    wx, wy = int(coords[0].strip()), int(coords[1].strip())
-                    _click_point(wx + 280, wy + 170)
-                else:
-                    subprocess.run(
-                        ["osascript", "-e", 'tell application "System Events" to key code 125\ndelay 0.2\ntell application "System Events" to key code 36'],
-                        shell=False, capture_output=True, text=True, timeout=5,
-                    )
-            else:
-                subprocess.run(
-                    ["osascript", "-e", 'tell application "System Events" to key code 125\ndelay 0.2\ntell application "System Events" to key code 36'],
-                    shell=False, capture_output=True, text=True, timeout=5,
-                )
-
-            if message:
-                send_block = '  delay 0.25\n  key code 36\n' if auto_send else ''
-                msg_script = (
-                    'delay 0.5\n'
-                    'tell application "System Events"\n'
-                    f'  keystroke "{esc_message}"\n'
-                    f'{send_block}'
-                    'end tell'
-                )
-                msg_res = subprocess.run(
-                    ["osascript", "-e", msg_script],
-                    shell=False, capture_output=True, text=True, timeout=8,
-                )
-                if msg_res.returncode == 0:
-                    if auto_send:
-                        reply = f"Opened {app_name}, opened '{contact}', and sent: '{message}'."
-                    else:
-                        reply = f"Opened {app_name}, opened '{contact}', and typed your message (press Return to send)."
-                else:
-                    reply = f"Opened '{contact}' in {app_name}, but could not type the message."
-            else:
-                reply = f"Opened '{contact}' chat in {app_name}. What message would you like me to send?"
-        except Exception as exc:
-            reply = f"Opened {app_name}, but messaging automation failed ({type(exc).__name__})."
-
         self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-            "text": reply,
+            "text": (
+                f"I cannot automatically send messages in {app_name} yet because verified "
+                "Accessibility recipient discovery is not available. Blind keystroke automation "
+                "is disabled for safety."
+            ),
+            "ok": False,
+            "error": "target_not_verified",
             "request_id": request_id,
         }, sender="command_agent")
+        return
+
+        # Blind keystroke / coordinate automation is disabled for safety.
+        # Verified Accessibility recipient discovery and message submission are deferred to Phase 7.
+        logger.warning(
+            "CommandAgent: Blocked blind messaging automation for app='%s' (verified AX target unavailable).",
+            app_name,
+        )
+        self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+            "text": (
+                f"I cannot automatically send messages in {app_name} yet because verified "
+                "Accessibility recipient discovery is not available. Blind keystroke automation "
+                "is disabled for safety."
+            ),
+            "ok": False,
+            "error": "target_not_verified",
+            "request_id": request_id,
+        }, sender="command_agent")
+        return
 
     def handle_open_reflex(self, payload: Dict[str, Any]):
         # Priority 1: Direct 'app' key
@@ -470,7 +413,11 @@ class CommandAgent:
                 app_name = match_groups[1]
                 
         if app_name:
-            result_msg = self.handle_open({"app": app_name})
+            result_msg = self.handle_open({
+                "app": app_name,
+                "session_id": str(payload.get("session_id") or ""),
+                "request_id": request_id,
+            })
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                 "text": result_msg,
                 "request_id": request_id

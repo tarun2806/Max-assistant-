@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Optional
+import hashlib
 import hmac
+import json
 import logging
 import secrets
 import threading
@@ -10,6 +12,51 @@ import time
 from core.kernel_state import SystemState, kernel_state
 
 logger = logging.getLogger("PERMISSIONS")
+
+_DIGEST_LEN = 64
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _normalize_value(value: Any) -> Any:
+    """Deterministically normalizes action parameters for canonical hashing."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        return [_normalize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return str(value)
+
+
+def canonical_param_digest(
+    tool_id: str,
+    action: str,
+    target: str,
+    params: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Returns a SHA-256 hex digest binding tool, action, target, and normalized parameters."""
+    if params is not None and not isinstance(params, dict):
+        raise ValueError("Action parameters must be a dict.")
+    normalized = _normalize_value(params or {})
+    canonical = json.dumps(
+        {
+            "tool_id": str(tool_id),
+            "action": str(action),
+            "target": str(target),
+            "params": normalized,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def is_valid_param_digest(digest: Optional[str]) -> bool:
+    if not isinstance(digest, str) or len(digest) != _DIGEST_LEN:
+        return False
+    return all(ch in _HEX_CHARS for ch in digest)
 
 
 class RiskLevel(str, Enum):
@@ -37,6 +84,8 @@ class PermissionAction:
     requires_confirmation: bool = False
     is_arbitrary_shell: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
+    params: Optional[Dict[str, Any]] = None
+    param_digest: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +94,7 @@ class PermissionCheckResult:
     reason: str
     audit_id: str
     confirmation_token: Optional[str] = None
+    param_digest: Optional[str] = None
 
 
 class PermissionManager:
@@ -55,7 +105,7 @@ class PermissionManager:
     - Arbitrary LLM-generated shell commands are always denied.
     - DIAGNOSTIC mode permits only READ_ONLY operations.
     - HIGH/CRITICAL actions (or actions marked requires_confirmation) require
-      explicit single-use, expiring user confirmation tokens.
+      explicit single-use, expiring, parameter-digest-bound user confirmation tokens.
     - All decisions are audit-logged without leaking sensitive payloads.
     """
 
@@ -64,7 +114,19 @@ class PermissionManager:
     def __init__(self, confirmation_ttl_s: float = DEFAULT_CONFIRMATION_TTL_S):
         self.confirmation_ttl_s = confirmation_ttl_s
         self._lock = threading.Lock()
-        self._pending_confirmations: Dict[str, tuple[str, str, str, str, float]] = {}
+        self._pending_confirmations: Dict[str, tuple[str, str, str, str, str, float]] = {}
+
+    def _resolve_digest(self, action: PermissionAction) -> Optional[str]:
+        if action.param_digest is not None:
+            normalized = action.param_digest.strip().lower() if isinstance(action.param_digest, str) else ""
+            if not is_valid_param_digest(normalized):
+                return None
+            return normalized
+        try:
+            source_params = action.params if action.params is not None else action.metadata
+            return canonical_param_digest(action.tool_id, action.action, action.target, source_params)
+        except (TypeError, ValueError):
+            return None
 
     def check(
         self,
@@ -94,6 +156,15 @@ class PermissionManager:
                 f"Blocked during DIAGNOSTIC mode (risk={action.risk_level.value}).",
             )
 
+        digest = self._resolve_digest(action)
+        if digest is None:
+            return self._record(
+                audit_id,
+                action,
+                PermissionDecision.DENY,
+                "Malformed action parameters or parameter digest.",
+            )
+
         # Rule 3: Require explicit user confirmation for high-impact actions
         needs_confirm = (
             action.requires_confirmation
@@ -102,22 +173,24 @@ class PermissionManager:
         if needs_confirm:
             # Never allow an LLM actor to self-approve with a confirmation token
             if confirmation_token and action.actor != "llm" and self._consume_confirmation(
-                confirmation_token, action.tool_id, action.action, action.target, action.session_id
+                confirmation_token, action.tool_id, action.action, action.target, action.session_id, digest
             ):
                 return self._record(
                     audit_id,
                     action,
                     PermissionDecision.ALLOW,
                     "Approved with valid user confirmation token.",
+                    param_digest=digest,
                 )
 
-            token = self._issue_confirmation(action.tool_id, action.action, action.target, action.session_id)
+            token = self._issue_confirmation(action.tool_id, action.action, action.target, action.session_id, digest)
             return self._record(
                 audit_id,
                 action,
                 PermissionDecision.REQUIRE_CONFIRMATION,
                 f"User confirmation required for {action.risk_level.value} action '{action.tool_id}:{action.action}'.",
                 confirmation_token=token,
+                param_digest=digest,
             )
 
         return self._record(
@@ -125,17 +198,37 @@ class PermissionManager:
             action,
             PermissionDecision.ALLOW,
             "Allowed by permission policy.",
+            param_digest=digest,
         )
 
-    def _issue_confirmation(self, tool_id: str, action: str, target: str, session_id: str = "") -> str:
+    def _issue_confirmation(
+        self,
+        tool_id: str,
+        action: str,
+        target: str,
+        session_id: str = "",
+        param_digest: str = "",
+    ) -> str:
         token = secrets.token_urlsafe(16)
         expires_at = time.time() + self.confirmation_ttl_s
         with self._lock:
             self._purge_expired_locked()
-            self._pending_confirmations[token] = (tool_id, action, target, session_id or "", expires_at)
+            self._pending_confirmations[token] = (
+                tool_id, action, target, session_id or "", param_digest, expires_at
+            )
         return token
 
-    def _consume_confirmation(self, token: str, tool_id: str, action: str, target: str, session_id: str = "") -> bool:
+    def _consume_confirmation(
+        self,
+        token: str,
+        tool_id: str,
+        action: str,
+        target: str,
+        session_id: str = "",
+        param_digest: str = "",
+    ) -> bool:
+        if not is_valid_param_digest(param_digest):
+            return False
         with self._lock:
             self._purge_expired_locked()
             matched_key = None
@@ -145,7 +238,9 @@ class PermissionManager:
                     break
             if matched_key is None:
                 return False
-            expected_tool, expected_action, expected_target, expected_session, expires_at = self._pending_confirmations[matched_key]
+            expected_tool, expected_action, expected_target, expected_session, expected_digest, expires_at = (
+                self._pending_confirmations[matched_key]
+            )
             if time.time() > expires_at:
                 self._pending_confirmations.pop(matched_key, None)
                 return False
@@ -154,6 +249,7 @@ class PermissionManager:
                 or expected_action != action
                 or expected_target != target
                 or expected_session != (session_id or "")
+                or not hmac.compare_digest(expected_digest, param_digest)
             ):
                 return False
             self._pending_confirmations.pop(matched_key, None)
@@ -183,13 +279,13 @@ class PermissionManager:
                     "target": target,
                     "expires_in_s": max(0.0, round(exp - now, 2)),
                 }
-                for (tool_id, action, target, sid, exp) in self._pending_confirmations.values()
+                for (tool_id, action, target, sid, _digest, exp) in self._pending_confirmations.values()
                 if session_id is None or sid == session_id
             ]
 
     def _purge_expired_locked(self) -> None:
         now = time.time()
-        expired = [t for t, (_, _, _, _, exp) in self._pending_confirmations.items() if now > exp]
+        expired = [t for t, (_, _, _, _, _, exp) in self._pending_confirmations.items() if now > exp]
         for token in expired:
             self._pending_confirmations.pop(token, None)
 
@@ -200,6 +296,7 @@ class PermissionManager:
         decision: PermissionDecision,
         reason: str,
         confirmation_token: Optional[str] = None,
+        param_digest: Optional[str] = None,
     ) -> PermissionCheckResult:
         logger.info(
             "PERMISSION audit=%s decision=%s tool=%s action=%s risk=%s actor=%s target=%s reason=%s",
@@ -217,6 +314,7 @@ class PermissionManager:
             reason=reason,
             audit_id=audit_id,
             confirmation_token=confirmation_token,
+            param_digest=param_digest,
         )
 
 

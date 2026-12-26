@@ -96,6 +96,7 @@ class STTAgent:
         # 🔄 MANDATORY CONVERSION: WebM/Opus -> 16kHz Mono WAV
         # This ensures Whisper gets exactly what it needs, regardless of browser format.
         wav_path = f"{audio_path}.wav"
+        created_wav = False
         try:
             logger.info(f"🔄 Converting {audio_path} to compatible WAV...")
             # -y: overwrite, -i: input, -ar: 16k rate, -ac: 1 channel, mono
@@ -105,6 +106,7 @@ class STTAgent:
                 wav_path
             ], check=True, capture_output=True)
             audio_path = wav_path
+            created_wav = True
         except Exception as e:
             logger.error(f"❌ Audio Conversion Failed: {e}")
             # Try to continue with original, but it likely fails handled by Whisper
@@ -127,11 +129,6 @@ class STTAgent:
             
             logger.info(f"✅ Transcription: '{text}'")
             
-            # Cleanup temporary wav if we created one
-            if audio_path.endswith(".wav") and audio_path != self.temp_audio_path:
-                try: os.remove(audio_path)
-                except: pass
-            
             # Validate result
             if not text:
                 logger.warning("⚠️ Empty transcription detected")
@@ -142,6 +139,12 @@ class STTAgent:
         except Exception as e:
             logger.error(f"❌ Transcription Error: {e}")
             return ""
+        finally:
+            if created_wav and os.path.exists(wav_path) and wav_path != self.temp_audio_path:
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
     
     def listen_and_transcribe(self, duration: int = 5) -> str:
         """

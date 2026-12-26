@@ -76,12 +76,26 @@ class VisionAgent:
             })
             return
 
+        # Atomic single camera owner lease shared with browser camera sessions
+        from core.vision.engine import camera_ownership
+        if not camera_ownership.acquire("native:vision_agent"):
+            logger.warning("VisionAgent: Refusing native camera capture while another camera owner holds the lease.")
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Browser camera is already active; refusing duplicate camera capture.",
+                "error": "camera_busy",
+                "request_id": payload.get("request_id"),
+            })
+            return
+
         with self._lock:
             if self.active:
                 return
             self.active = True
             if self.bus.loop and self.bus.loop.is_running():
                 self.stream_task = asyncio.run_coroutine_threadsafe(self._stream_loop(), self.bus.loop)
+            else:
+                self.active = False
+                camera_ownership.release("native:vision_agent")
         logger.info("VisionAgent: Explicit camera stream started.")
 
     async def _stream_loop(self):
@@ -133,6 +147,11 @@ class VisionAgent:
                     await asyncio.sleep(5.0)
         finally:
             await asyncio.to_thread(cap.release)
+            try:
+                from core.vision.engine import camera_ownership
+                camera_ownership.release("native:vision_agent")
+            except Exception:
+                pass
             with self._lock:
                 self.active = False
 
@@ -141,6 +160,11 @@ class VisionAgent:
             self.active = False
             task = self.stream_task
             self.stream_task = None
+        try:
+            from core.vision.engine import camera_ownership
+            camera_ownership.release("native:vision_agent")
+        except Exception:
+            pass
         if task is not None and not task.done():
             try:
                 task.cancel()

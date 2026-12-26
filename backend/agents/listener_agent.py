@@ -4,7 +4,7 @@ import time
 import subprocess
 import json
 import numpy as np
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from core.agent_bus import AgentBus
 from hardware_io.stt import STTEngine
 
@@ -36,11 +36,22 @@ class ListenerAgent:
         except:
             return 0.0
 
+    def _cleanup_owned_temp(self, path: Optional[str], cleanup_after: bool) -> None:
+        if not cleanup_after or not path:
+            return
+        for candidate in (path, f"{path}.normalized.wav"):
+            try:
+                if os.path.isfile(candidate) and not os.path.islink(candidate):
+                    os.remove(candidate)
+            except OSError:
+                pass
+
     def handle_audio(self, payload: Dict[str, Any]):
         path = payload.get("path")
         request_id = payload.get("request_id")
         context = payload.get("context", {})
         is_archival = context.get("purpose") == "archival"
+        cleanup_after = bool(payload.get("cleanup_after"))
         
         self.last_audio_time = time.time()
         self.current_request_id = request_id
@@ -48,6 +59,8 @@ class ListenerAgent:
         
         if not path or not os.path.exists(path):
             logger.error("❌ Listener: Invalid audio path.")
+            self.is_processing = False
+            self._cleanup_owned_temp(path, cleanup_after)
             return
 
         # 🚀 ARCHIVAL MODE (Slow Path / Memory Only)
@@ -69,6 +82,7 @@ class ListenerAgent:
                 logger.error(f"❌ Archival Failed: {e}")
             finally:
                 self.is_processing = False
+                self._cleanup_owned_temp(path, cleanup_after)
             return
 
         # ⚡ INTERACTIVE MODE (Legacy/Backend-Only Clients)
@@ -134,6 +148,7 @@ class ListenerAgent:
             logger.error(f"❌ Listener Streaming Error: {e}")
         finally:
             self.is_processing = False
+            self._cleanup_owned_temp(path, cleanup_after)
 
     def stop_processing(self, payload: Dict[str, Any]):
         if payload.get("request_id") == self.current_request_id:

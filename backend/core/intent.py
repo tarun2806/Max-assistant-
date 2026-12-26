@@ -55,8 +55,11 @@ _INFO_RETRIEVAL_RE = re.compile(r"\b(search|look up|lookup|find info|latest|news
 _UNSUPPORTED_RE = re.compile(r"\b(hack|exploit|bypass password|run bash|run shell|execute arbitrary|format disk|delete system32|sudo )\b", re.I)
 _MULTI_STEP_RE = re.compile(r"\b(then|after that|and then|step by step|first .+ then)\b", re.I)
 _AMBIGUOUS_RE = re.compile(r"^\s*(do it|open it|close it|fix it|send it|delete it|run it|that|help)\s*[.?!]*\s*$", re.I)
-_OPEN_APP_RE = re.compile(r"^\s*(?:open|launch|start)\s+([a-zA-Z0-9 ._-]{1,40})\s*$", re.I)
-_CLOSE_APP_RE = re.compile(r"^\s*(?:close|quit|exit)\s+([a-zA-Z0-9 ._-]{1,40})\s*$", re.I)
+_OPEN_APP_RE = re.compile(r"^\s*(?:can you\s+|please\s+)?(?:open|launch|start)\s+([a-zA-Z0-9 ._-]{1,40})\s*[.?!]*$", re.I)
+_CLOSE_APP_RE = re.compile(r"^\s*(?:can you\s+|please\s+)?(?:close|quit|exit)\s+([a-zA-Z0-9 ._-]{1,40})\s*[.?!]*$", re.I)
+_BROWSER_ALIAS_RE = re.compile(r"^(?:my\s+)?(?:web\s+)?browser$", re.I)
+_VAGUE_SEARCH_RE = re.compile(r"^\s*(?:i need to\s+|can you\s+)?search(?:\s+for)?\s+something\s*[.?!]*$", re.I)
+_RECALL_CONTEXT_RE = re.compile(r"^\s*(?:what were we discussing(?: earlier)?|continue(?: where we stopped| what you were doing)?)\s*[.?!]*$", re.I)
 
 
 class IntentClassifier:
@@ -110,7 +113,7 @@ class IntentClassifier:
                 is_action=False,
             )
 
-        # 4. Ambiguous single-pronoun requests
+        # 4. Ambiguous single-pronoun requests or vague search intents
         if _AMBIGUOUS_RE.match(cleaned):
             return StructuredIntent(
                 name="AMBIGUOUS",
@@ -118,6 +121,23 @@ class IntentClassifier:
                 confidence=0.9,
                 needs_clarification=True,
                 clarification_prompt="Could you clarify which app, file, or item you mean?",
+            )
+
+        if _VAGUE_SEARCH_RE.match(cleaned):
+            return StructuredIntent(
+                name="AMBIGUOUS_SEARCH",
+                category=IntentCategory.CLARIFICATION_REQUIRED,
+                confidence=0.88,
+                needs_clarification=True,
+                clarification_prompt="What topic would you like me to search for?",
+            )
+
+        if _RECALL_CONTEXT_RE.match(cleaned):
+            return StructuredIntent(
+                name="FOLLOW_UP",
+                category=IntentCategory.FOLLOW_UP,
+                confidence=0.86,
+                is_action=False,
             )
 
         # 5. Multi-step task detection
@@ -134,6 +154,8 @@ class IntentClassifier:
         open_match = _OPEN_APP_RE.match(cleaned)
         if open_match:
             app_name = open_match.group(1).strip()
+            if _BROWSER_ALIAS_RE.match(app_name):
+                app_name = "Safari"
             cap = "open_app" if capability_manager.get("open_app") else None
             return StructuredIntent(
                 name="OPEN_APP",

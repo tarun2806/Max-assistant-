@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 import psutil
-import os
+import time
 from adapters.api.location_utils import get_current_location
 
 router = APIRouter(prefix="/system", tags=["system"])
@@ -25,12 +25,15 @@ async def get_system_stats():
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
         pass
 
+    uptime_s = max(0, int(time.time() - psutil.boot_time()))
+    hours, rem = divmod(uptime_s, 3600)
+    mins = rem // 60
     return {
         "cpu": psutil.cpu_percent(interval=None),
         "ram": psutil.virtual_memory().percent,
         "disk": psutil.disk_usage('/').percent,
         "processes": len(psutil.pids()),
-        "uptime": os.popen("uptime").read().split(',')[0].strip(),
+        "uptime": f"up {hours}h {mins}m",
         "top_processes": processes
     }
 

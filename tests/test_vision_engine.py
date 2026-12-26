@@ -1237,3 +1237,83 @@ def test_vision_agent_enforces_permission_and_thermal_pause(monkeypatch):
         assert agent.active is False
         assert bus.emit.call_args_list[-1][0][1].get("error") == "thermal_paused"
         mock_cap.assert_not_called()
+
+
+def test_phase4_vision_agent_refuses_duplicate_capture_when_browser_active():
+    from unittest.mock import MagicMock, patch
+    from agents.vision_agent import VisionAgent
+    from core.vision.engine import visual_session_memory
+
+    visual_session_memory.clear_all()
+    visual_session_memory.record("browser-cam-1", {"summary": "desk"}, owner_id="owner-1")
+    try:
+        bus = MagicMock()
+        agent = VisionAgent(bus)
+        with patch("agents.vision_agent.cv2.VideoCapture") as mock_cap:
+            agent.start_stream({"request_id": "dup-cam-1"})
+            mock_cap.assert_not_called()
+        payload = bus.emit.call_args_list[-1][0][1]
+        assert payload.get("error") == "camera_busy"
+    finally:
+        visual_session_memory.clear_all()
+
+
+def test_phase4_analyze_camera_frame_rejects_corrupt_jpeg_safely():
+    from core.vision.engine import analyze_camera_frame
+
+    # Passes magic-byte check (\xff\xd8\xff) but fails decode safely
+    res = analyze_camera_frame(
+        b"\xff\xd8\xff\xe0" + b"\x00" * 64,
+        resource_policy_fn=lambda: {"allow_inference": True},
+    )
+    assert res["ok"] is False
+    assert "decode" in res["error"].lower() or "image" in res["error"].lower()
+
+
+def test_phase4_atomic_camera_ownership_concurrency():
+    import threading
+    from core.vision.engine import CameraOwnership
+
+    lease = CameraOwnership()
+    winners = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(6)
+
+    def _contend(owner_name):
+        barrier.wait()
+        if lease.acquire(owner_name):
+            with lock:
+                winners.append(owner_name)
+
+    threads = [threading.Thread(target=_contend, args=(f"owner-{i}",)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.0)
+
+    assert len(winners) == 1
+    assert lease.current_owner() == winners[0]
+    # Wrong owner cannot release
+    assert lease.release("wrong-owner") is False
+    assert lease.current_owner() == winners[0]
+    # True owner releases cleanly; duplicate release is safe
+    assert lease.release(winners[0]) is True
+    assert lease.release(winners[0]) is False
+    assert lease.current_owner() is None
+
+
+def test_phase4_analyze_camera_frame_rejects_excess_pixel_count():
+    import cv2
+    import numpy as np
+    from core.vision.engine import MAX_CAMERA_IMAGE_PIXELS, analyze_camera_frame
+
+    # 1600x1600 = 2,560,000 px > MAX_CAMERA_IMAGE_PIXELS (1,843,200 px)
+    img = np.zeros((1600, 1600, 3), dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    res = analyze_camera_frame(
+        bytes(buf),
+        resource_policy_fn=lambda: {"allow_inference": True},
+    )
+    assert res["ok"] is False
+    assert str(MAX_CAMERA_IMAGE_PIXELS) in res["error"] or "pixel count" in res["error"].lower()

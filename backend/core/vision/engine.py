@@ -28,6 +28,44 @@ logger = logging.getLogger("VISUAL_ENGINE")
 
 MAX_VIDEO_FRAMES = 12
 MAX_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_CAMERA_IMAGE_PIXELS = 960 * 960 * 2  # 1,843,200 px
+
+
+class CameraOwnership:
+    """Atomic, single-owner lease shared between browser camera sessions and native capture."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._owner: Optional[str] = None
+
+    def acquire(self, owner: str) -> bool:
+        clean = (owner or "").strip()
+        if not clean:
+            return False
+        with self._lock:
+            if self._owner is not None and self._owner != clean:
+                return False
+            self._owner = clean
+            return True
+
+    def release(self, owner: str) -> bool:
+        clean = (owner or "").strip()
+        with self._lock:
+            if self._owner != clean:
+                return False
+            self._owner = None
+            return True
+
+    def force_release(self) -> None:
+        with self._lock:
+            self._owner = None
+
+    def current_owner(self) -> Optional[str]:
+        with self._lock:
+            return self._owner
+
+
+camera_ownership = CameraOwnership()
 
 
 class VisualSessionMemory:
@@ -37,16 +75,27 @@ class VisualSessionMemory:
     - Cleared immediately on camera disable, session end, or backend shutdown.
     """
 
-    def __init__(self, max_items_per_session: int = 5, ttl_s: float = 300.0):
+    def __init__(
+        self,
+        max_items_per_session: int = 5,
+        ttl_s: float = 300.0,
+        ownership: Optional[CameraOwnership] = None,
+    ):
         self.max_items = max(1, int(max_items_per_session))
         self.ttl_s = max(10.0, float(ttl_s))
+        self._ownership = ownership
         self._lock = threading.Lock()
         self._sessions: Dict[str, List[Dict[str, Any]]] = {}
+        self._owners: Dict[str, str] = {}
 
-    def record(self, session_id: str, observation: Dict[str, Any]) -> None:
+    def record(self, session_id: str, observation: Dict[str, Any], owner_id: str = "") -> bool:
         sid = (session_id or "").strip()
         if not sid:
-            return
+            return False
+        owner = (owner_id or "").strip()
+        lease_owner = f"browser:{sid}"
+        if self._ownership is not None and not self._ownership.acquire(lease_owner):
+            return False
         now = time.time()
         entry = {
             "timestamp": now,
@@ -60,36 +109,58 @@ class VisualSessionMemory:
             "provider": str(observation.get("engine") or "apple_vision_local"),
         }
         with self._lock:
+            existing_owner = self._owners.get(sid)
+            if existing_owner and owner and existing_owner != owner:
+                return False
+            if owner and not existing_owner:
+                self._owners[sid] = owner
             items = [x for x in self._sessions.get(sid, []) if (now - x["timestamp"]) <= self.ttl_s]
             items.append(entry)
             self._sessions[sid] = items[-self.max_items:]
+            return True
 
-    def get_recent(self, session_id: str) -> List[Dict[str, Any]]:
+    def get_recent(self, session_id: str, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
         sid = (session_id or "").strip()
         if not sid:
             return []
         now = time.time()
         with self._lock:
+            existing_owner = self._owners.get(sid)
+            if owner_id is not None and existing_owner and existing_owner != (owner_id or "").strip():
+                return []
             items = [x for x in self._sessions.get(sid, []) if (now - x["timestamp"]) <= self.ttl_s]
             if items:
                 self._sessions[sid] = items
             else:
                 self._sessions.pop(sid, None)
+                self._owners.pop(sid, None)
             return list(items)
 
-    def clear(self, session_id: str) -> int:
+    def clear(self, session_id: str, owner_id: Optional[str] = None) -> int:
         sid = (session_id or "").strip()
         if not sid:
             return 0
         with self._lock:
+            if owner_id is not None:
+                existing_owner = self._owners.get(sid)
+                if existing_owner and existing_owner != (owner_id or "").strip():
+                    raise PermissionError("Camera session is owned by another caller.")
             removed = self._sessions.pop(sid, [])
-            return len(removed)
+            self._owners.pop(sid, None)
+        if self._ownership is not None:
+            self._ownership.release(f"browser:{sid}")
+        return len(removed)
 
     def clear_all(self) -> int:
         with self._lock:
             total = sum(len(v) for v in self._sessions.values())
+            sids = list(self._sessions.keys())
             self._sessions.clear()
-            return total
+            self._owners.clear()
+        if self._ownership is not None:
+            for sid in sids:
+                self._ownership.release(f"browser:{sid}")
+        return total
 
     def active_session_count(self) -> int:
         now = time.time()
@@ -97,10 +168,15 @@ class VisualSessionMemory:
             stale = [k for k, v in self._sessions.items() if not v or (now - v[-1]["timestamp"]) > self.ttl_s]
             for k in stale:
                 self._sessions.pop(k, None)
-            return len(self._sessions)
+                self._owners.pop(k, None)
+            count = len(self._sessions)
+        if self._ownership is not None:
+            for k in stale:
+                self._ownership.release(f"browser:{k}")
+        return count
 
 
-visual_session_memory = VisualSessionMemory()
+visual_session_memory = VisualSessionMemory(ownership=camera_ownership)
 
 
 class LocalVisionProvider:
@@ -112,13 +188,15 @@ class LocalVisionProvider:
     - Runs CPU-only inference (use_gpu=False) with thermal/battery thread limits.
     """
 
-    def __init__(self, models_dir: Optional[Path] = None, manager=None):
+    def __init__(self, models_dir: Optional[Path] = None, manager=None, idle_unload_s: float = 90.0):
         self._models_dir = Path(models_dir) if models_dir else None
         self._manager = manager
+        self.idle_unload_s = max(10.0, min(600.0, float(idle_unload_s)))
         self._lock = threading.Lock()
         self._llm = None
         self._handler = None
         self._loaded_name: Optional[str] = None
+        self._last_used_ts: float = 0.0
 
     def _get_manager(self):
         if self._manager is not None:
@@ -162,6 +240,7 @@ class LocalVisionProvider:
             "model_name": found["name"] if found else None,
             "handler": found["handler"] if found else None,
             "loaded": self._llm is not None,
+            "idle_unload_s": self.idle_unload_s,
             "local_only": True,
         }
 
@@ -171,16 +250,48 @@ class LocalVisionProvider:
         policy = mgr.resource_policy() or {}
         if not policy.get("allow_inference", True):
             raise RuntimeError(policy.get("reason") or "VLM paused due to thermal pressure.")
+        in_flight_fn = getattr(mgr, "is_in_flight", None)
+        if callable(in_flight_fn) and in_flight_fn():
+            mgr.unload()
+            raise RuntimeError("Text LLM inference is still running; refusing simultaneous VLM load.")
         mgr.unload()
 
     def unload(self) -> bool:
         """Releases loaded VLM weights and projector immediately."""
         with self._lock:
             had = self._llm is not None or self._handler is not None
+            if self._llm is not None:
+                close_fn = getattr(self._llm, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
             self._llm = None
             self._handler = None
             self._loaded_name = None
+            self._last_used_ts = 0.0
         return had
+
+    def unload_if_idle(self, now: Optional[float] = None) -> bool:
+        """Unloads resident VLM weights after inactivity."""
+        ts = now if now is not None else time.time()
+        with self._lock:
+            if self._llm is None:
+                return False
+            if (ts - self._last_used_ts) >= self.idle_unload_s:
+                close_fn = getattr(self._llm, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                self._llm = None
+                self._handler = None
+                self._loaded_name = None
+                self._last_used_ts = 0.0
+                return True
+            return False
 
     def analyze_image(
         self,
@@ -207,6 +318,14 @@ class LocalVisionProvider:
             try:
                 if self._llm is None or self._loaded_name != spec["name"]:
                     # Single heavyweight model policy: unload text LLM before loading VLM.
+                    in_flight_fn = getattr(mgr, "is_in_flight", None)
+                    if callable(in_flight_fn) and in_flight_fn():
+                        mgr.unload()
+                        return {
+                            "ok": False,
+                            "busy": True,
+                            "error": "Text LLM inference is still running; VLM load deferred.",
+                        }
                     mgr.unload()
                     from llama_cpp import Llama
                     from llama_cpp import llama_chat_format
@@ -227,6 +346,7 @@ class LocalVisionProvider:
                     self._handler = handler
                     self._loaded_name = spec["name"]
                     logger.info("Loaded local VLM '%s' (handler=%s, n_threads=%d).", spec["name"], spec["handler"], n_threads)
+                self._last_used_ts = time.time()
 
                 data_uri = "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode("ascii")
                 out = self._llm.create_chat_completion(
@@ -289,6 +409,7 @@ def analyze_camera_frame(
     Respects LocalModelManager.resource_policy() (thermal/battery guard).
     Zero cloud APIs, zero external uploads, no continuous capture.
     """
+    t_start = time.monotonic()
     policy_fn = resource_policy_fn or VisualEngine._default_resource_policy
     policy = policy_fn() or {}
     if not policy.get("allow_inference", True):
@@ -302,6 +423,25 @@ def analyze_camera_frame(
         validate_image_bytes(image_bytes)
     except VisualValidationError as exc:
         return {"ok": False, "error": str(exc)}
+
+    # Guard against decompression-bomb frames before passing to native Vision.
+    try:
+        import cv2
+        import numpy as _np
+        arr = _np.frombuffer(image_bytes, dtype=_np.uint8)
+        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if decoded is None:
+            return {"ok": False, "error": "Could not decode image frame."}
+        dh, dw = decoded.shape[:2]
+        if dw > 4096 or dh > 4096 or dw <= 0 or dh <= 0:
+            return {"ok": False, "error": f"Image dimensions ({dw}x{dh}) exceed safe limit (4096px)."}
+        if (dw * dh) > MAX_CAMERA_IMAGE_PIXELS:
+            return {"ok": False, "error": f"Image pixel count ({dw * dh}) exceeds safe limit ({MAX_CAMERA_IMAGE_PIXELS})."}
+        del decoded, arr
+    except ImportError:
+        pass
+    except Exception:
+        return {"ok": False, "error": "Failed to validate decoded image dimensions."}
 
     try:
         import Foundation
@@ -359,14 +499,16 @@ def analyze_camera_frame(
             if payload:
                 barcodes.append({"symbology": symbology, "value": payload[:300]})
 
-        # 4. Visible OCR text
+        # 4. Visible OCR text (with confidence values)
         ocr_lines = []
+        ocr_confidences = []
         for obs in (ocr_req.results() or []):
             cands = obs.topCandidates_(1)
             if cands and len(cands) > 0:
                 txt = str(cands[0].string() or "").strip()
                 if txt:
                     ocr_lines.append(txt[:160])
+                    ocr_confidences.append(round(float(cands[0].confidence()), 3))
         ocr_text = " | ".join(ocr_lines[:20])
 
         # Build concise human-readable local summary
@@ -391,6 +533,8 @@ def analyze_camera_frame(
 
         return {
             "ok": True,
+            "timestamp": time.time(),
+            "processing_ms": round((time.monotonic() - t_start) * 1000.0, 1),
             "labels": labels,
             "top_labels": [l["label"] for l in labels[:6]],
             "face_count": face_count,
@@ -398,6 +542,7 @@ def analyze_camera_frame(
             "hand_count": hand_count,
             "barcodes": barcodes,
             "ocr_text": ocr_text,
+            "ocr_confidences": ocr_confidences[:20],
             "summary": summary,
             "engine": "apple_vision_local",
         }
