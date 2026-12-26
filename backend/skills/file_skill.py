@@ -4,6 +4,7 @@ from typing import Dict, Any
 from core.agent_bus import AgentBus
 from core.security_manager import SecurityManager
 from core.capabilities import capability_manager
+from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
 
 logger = logging.getLogger("SKILL_FILE_SYSTEM")
 
@@ -24,13 +25,19 @@ class FileSkill:
             "create_file",
             "Creates a new file with content at a specified path.",
             {"path": "Full file path", "content": "Text content"},
-            "EXECUTE_FILE_SKILL"
+            "EXECUTE_FILE_SKILL",
+            risk_level=RiskLevel.HIGH,
+            requires_confirmation=True,
+            category="filesystem",
         )
         capability_manager.register(
             "print_file",
             "Sends a local file to the default system printer.",
             {"path": "Full file path"},
-            "EXECUTE_FILE_SKILL"
+            "EXECUTE_FILE_SKILL",
+            risk_level=RiskLevel.HIGH,
+            requires_confirmation=True,
+            category="filesystem",
         )
 
     def handle_task(self, payload: Dict[str, Any]):
@@ -70,6 +77,30 @@ class FileSkill:
             self.bus.emit("SPEAK_REQUEST", {"text": f"I cannot create files in that directory due to security protocols, Sir."})
             if plan_id:
                 self.bus.emit("TASK_COMPLETED", {"plan_id": plan_id, "task_id": task_id, "status": "failure", "error": error_msg, "request_id": request_id})
+            return
+
+        import hashlib
+        content_digest = hashlib.sha256(str(content).encode("utf-8")).hexdigest()[:12]
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="file_skill",
+                action="create_file",
+                risk_level=RiskLevel.HIGH,
+                target=f"{full_path}:{content_digest}",
+                session_id=str(payload.get("session_id") or ""),
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"User confirmation is required before creating {path}.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            if plan_id:
+                self.bus.emit("TASK_COMPLETED", {"plan_id": plan_id, "task_id": task_id, "status": "failure", "error": "confirmation_required", "request_id": request_id})
             return
 
         try:
@@ -156,6 +187,28 @@ class FileSkill:
              if plan_id:
                   self.bus.emit("TASK_COMPLETED", {"plan_id": plan_id, "task_id": task_id, "status": "failure", "error": error_msg, "request_id": request_id})
              return
+
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="file_skill",
+                action="print_file",
+                risk_level=RiskLevel.HIGH,
+                target=full_path,
+                session_id=str(payload.get("session_id") or ""),
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"User confirmation is required before printing {os.path.basename(full_path)}.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            if plan_id:
+                self.bus.emit("TASK_COMPLETED", {"plan_id": plan_id, "task_id": task_id, "status": "failure", "error": "confirmation_required", "request_id": request_id})
+            return
 
         logger.info(f"🖨️ Skill: Printing file -> {full_path}")
         try:

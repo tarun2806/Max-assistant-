@@ -195,3 +195,60 @@ def test_cognition_agent_deduplicates_request_id():
         agent._start_thinking_task({"text": "hello", "request_id": "cog-dup-1"}, is_background=True)
         assert mock_sched.call_count == 1
 
+
+
+def test_file_skill_create_and_print_require_confirmation(tmp_path):
+    from skills.file_skill import FileSkill
+
+    bus = MagicMock()
+    skill = FileSkill(bus)
+    target = tmp_path / "note.txt"
+
+    with patch("skills.file_skill.SecurityManager.validate_path", return_value=True), \
+         patch("skills.file_skill.SecurityManager.execute_safe") as mock_exec:
+        skill.handle_create({"path": str(target), "content": "hi", "request_id": "fs-1"})
+        assert not target.exists()
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "confirmation_required"
+        assert bus.emit.call_args_list[-1][0][1].get("confirmation_token")
+
+        target.write_text("existing")
+        skill.handle_print({"path": str(target), "request_id": "fs-2"})
+        mock_exec.assert_not_called()
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "confirmation_required"
+        assert bus.emit.call_args_list[-1][0][1].get("confirmation_token")
+
+
+def test_browser_skill_checks_permission_manager():
+    from skills.browser_skill import BrowserSkill
+    from core.permissions import PermissionCheckResult, PermissionDecision
+
+    bus = MagicMock()
+    skill = BrowserSkill(bus)
+    denied = PermissionCheckResult(
+        decision=PermissionDecision.DENY,
+        reason="blocked",
+        audit_id="br001",
+    )
+    with patch("skills.browser_skill.permission_manager.check", return_value=denied), \
+         patch("skills.browser_skill.webbrowser.open") as mock_open:
+        skill.handle_open_url({"url": "https://example.com", "request_id": "br-1"})
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "permission_denied"
+        skill.handle_search({"query": "python", "request_id": "br-2"})
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "permission_denied"
+        mock_open.assert_not_called()
+
+
+def test_knowledge_skill_blocks_outbound_lookup_in_local_only_mode():
+    from types import SimpleNamespace
+    from core.config import LLMMode
+    from skills.knowledge_skill import KnowledgeSkill
+
+    bus = MagicMock()
+    skill = KnowledgeSkill(bus)
+
+    with patch("skills.knowledge_skill.load_settings", return_value=SimpleNamespace(llm_mode=LLMMode.LOCAL_ONLY)), \
+         patch("skills.knowledge_skill.wikipedia.summary") as mock_wiki:
+        skill.handle({"query": "Python programming", "request_id": "kw-1"})
+        mock_wiki.assert_not_called()
+        payload = bus.emit.call_args_list[-1][0][1]
+        assert payload.get("error") == "local_only_mode"

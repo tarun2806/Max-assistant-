@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Dict, Optional
 
@@ -25,6 +26,7 @@ class VisionAgent:
 
     def __init__(self, bus: AgentBus):
         self.bus = bus
+        self._lock = threading.Lock()
         self.active = False
         self.interval = 1.0
         self.stream_task: Optional[asyncio.Future] = None
@@ -36,31 +38,74 @@ class VisionAgent:
         self.bus.subscribe("STOP_VISION", self.stop_stream)
         self.bus.subscribe("VISION_SNAPSHOT_REQUEST", self.handle_snapshot)
 
+    @staticmethod
+    def _resource_policy() -> Dict[str, Any]:
+        try:
+            from core.llm_engine.model_manager import get_local_model_manager
+            return get_local_model_manager().resource_policy() or {"allow_inference": True}
+        except Exception:
+            return {"allow_inference": True}
+
     def start_stream(self, payload: Dict[str, Any]):
-        if self.active:
+        payload = payload or {}
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="vision_agent",
+                action="camera_stream",
+                risk_level=RiskLevel.MEDIUM,
+                target="camera_0",
+                session_id=str(payload.get("session_id") or ""),
+            )
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Camera stream denied by permission policy.",
+                "error": "permission_denied",
+                "request_id": payload.get("request_id"),
+            })
             return
-        self.active = True
-        if self.bus.loop and self.bus.loop.is_running():
-            self.stream_task = asyncio.run_coroutine_threadsafe(self._stream_loop(), self.bus.loop)
+
+        policy = self._resource_policy()
+        if not policy.get("allow_inference", True):
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": policy.get("reason") or "Camera stream paused due to thermal pressure.",
+                "error": "thermal_paused",
+                "request_id": payload.get("request_id"),
+            })
+            return
+
+        with self._lock:
+            if self.active:
+                return
+            self.active = True
+            if self.bus.loop and self.bus.loop.is_running():
+                self.stream_task = asyncio.run_coroutine_threadsafe(self._stream_loop(), self.bus.loop)
         logger.info("VisionAgent: Explicit camera stream started.")
 
     async def _stream_loop(self):
-        cap = cv2.VideoCapture(0)
+        cap = await asyncio.to_thread(cv2.VideoCapture, 0)
         try:
             if not cap.isOpened():
                 logger.warning("VisionAgent: Camera unavailable or permission denied.")
-                self.active = False
+                with self._lock:
+                    self.active = False
                 return
             for _ in range(5):
-                cap.read()
+                await asyncio.to_thread(cap.read)
             while self.active:
                 try:
-                    ret, frame = cap.read()
+                    policy = self._resource_policy()
+                    if not policy.get("allow_inference", True):
+                        logger.warning("VisionAgent: Stopping camera stream due to thermal pressure.")
+                        break
+                    ret, frame = await asyncio.to_thread(cap.read)
                     if not ret:
                         await asyncio.sleep(1.0)
                         continue
                     if self.passive_ctrl.should_run_inference(frame) and self.model:
-                        results = self.model(frame, verbose=False)
+                        results = await asyncio.to_thread(self.model, frame, verbose=False)
                         detected = []
                         for r in results:
                             for box in r.boxes:
@@ -87,17 +132,20 @@ class VisionAgent:
                     logger.error("Vision loop error: %s", type(exc).__name__)
                     await asyncio.sleep(5.0)
         finally:
-            cap.release()
-            self.active = False
+            await asyncio.to_thread(cap.release)
+            with self._lock:
+                self.active = False
 
     def stop_stream(self, payload: Optional[Dict[str, Any]] = None):
-        self.active = False
-        if self.stream_task is not None and not self.stream_task.done():
+        with self._lock:
+            self.active = False
+            task = self.stream_task
+            self.stream_task = None
+        if task is not None and not task.done():
             try:
-                self.stream_task.cancel()
+                task.cancel()
             except Exception:
                 pass
-        self.stream_task = None
         logger.info("VisionAgent: Visual Cortex Deactivated.")
 
     def stop(self):
@@ -106,9 +154,29 @@ class VisionAgent:
 
     def handle_snapshot(self, payload: Dict[str, Any]):
         """Captures an on-demand frame. Does NOT persist to disk unless persist=True is explicitly requested."""
+        payload = payload or {}
         raw_id = str(payload.get("request_id") or f"snap_{int(time.time())}")
         safe_id = _SAFE_ID_RE.sub("_", raw_id)[:48] or "snapshot"
         persist = bool(payload.get("persist", False))
+
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="vision_agent",
+                action="camera_snapshot",
+                risk_level=RiskLevel.MEDIUM if persist else RiskLevel.READ_ONLY,
+                target="camera_0",
+                session_id=str(payload.get("session_id") or ""),
+            )
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Camera snapshot denied by permission policy.",
+                "error": "permission_denied",
+                "request_id": payload.get("request_id"),
+            })
+            return
 
         cap = cv2.VideoCapture(0)
         try:

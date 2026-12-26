@@ -1198,3 +1198,42 @@ def test_camera_routing_separates_query_from_control():
 
     asyncio.run(_run())
 
+
+
+def test_vision_agent_enforces_permission_and_thermal_pause(monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from core.permissions import PermissionCheckResult, PermissionDecision
+    from agents.vision_agent import VisionAgent
+
+    bus = MagicMock()
+    bus.loop = None
+    agent = VisionAgent(bus)
+
+    # 1. Permission denied blocks stream start and persisted snapshot without opening camera
+    denied = PermissionCheckResult(
+        decision=PermissionDecision.DENY,
+        reason="blocked in diagnostic mode",
+        audit_id="vis001",
+    )
+    with patch("core.permissions.permission_manager.check", return_value=denied), \
+         patch("agents.vision_agent.cv2.VideoCapture") as mock_cap:
+        agent.start_stream({"request_id": "v-perm-1"})
+        assert agent.active is False
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "permission_denied"
+        agent.handle_snapshot({"persist": True, "request_id": "v-perm-2"})
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "permission_denied"
+        mock_cap.assert_not_called()
+
+    # 2. Thermal pause blocks stream start
+    allowed = PermissionCheckResult(
+        decision=PermissionDecision.ALLOW,
+        reason="ok",
+        audit_id="vis002",
+    )
+    with patch("core.permissions.permission_manager.check", return_value=allowed), \
+         patch.object(agent, "_resource_policy", return_value={"allow_inference": False, "reason": "Thermal critical"}), \
+         patch("agents.vision_agent.cv2.VideoCapture") as mock_cap:
+        agent.start_stream({"request_id": "v-therm-1"})
+        assert agent.active is False
+        assert bus.emit.call_args_list[-1][0][1].get("error") == "thermal_paused"
+        mock_cap.assert_not_called()

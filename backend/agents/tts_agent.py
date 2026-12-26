@@ -32,6 +32,7 @@ class TTSAgent:
         self._streamed_ids = deque(maxlen=20)
         self._speech_queue: deque = deque(maxlen=16)
         self._draining = False
+        self._drain_gen = 0
 
         self.bus.subscribe("TTS_SPEAK_CHUNK", self.handle_speak_chunk)
         self.bus.subscribe("INTERACTION_FINAL", self.handle_speak)
@@ -58,6 +59,8 @@ class TTSAgent:
     def handle_interrupt(self, payload: Dict[str, Any]):
         """Barge-in: clear queued chunks and stop only the active MAX-owned speech process."""
         with self._lock:
+            self._drain_gen += 1
+            self._draining = False
             self._speech_queue.clear()
             proc = self.current_process
             self.current_process = None
@@ -76,46 +79,63 @@ class TTSAgent:
             self._streamed_ids.append(req_id)
 
         start_drainer = False
+        gen = 0
         with self._lock:
             self._speech_queue.append((text, payload))
             if not self._draining and self.current_process is None:
                 self._draining = True
+                gen = self._drain_gen
                 start_drainer = True
         if start_drainer:
-            self.bus.executor.submit(self._drain_queue)
+            self.bus.executor.submit(self._drain_queue, gen)
 
-    def _drain_queue(self):
-        while True:
-            with self._lock:
-                if not self._speech_queue:
-                    self._draining = False
-                    return
-                text, payload = self._speech_queue.popleft()
-            req_id = payload.get("request_id")
-            try:
-                self.bus.emit("TTS_START", {"request_id": req_id})
-                cmd = ["say", "-v", self.voice]
-                if self.rate is not None:
-                    cmd.extend(["-r", str(int(self.rate))])
-                cmd.extend(["--", text])
-                proc = subprocess.Popen(cmd)
+    def _drain_queue(self, gen: int = 0):
+        try:
+            while True:
                 with self._lock:
-                    self.current_process = proc
-                proc.wait()
-                with self._lock:
-                    if self.current_process is not proc:
+                    if gen != self._drain_gen or not self._speech_queue:
+                        if gen == self._drain_gen:
+                            self._draining = False
                         return
-                    self.current_process = None
-                    more = bool(self._speech_queue)
-                if not more:
+                    text, payload = self._speech_queue.popleft()
+                req_id = payload.get("request_id")
+                try:
+                    self.bus.emit("TTS_START", {"request_id": req_id})
+                    cmd = ["say", "-v", self.voice]
+                    if self.rate is not None:
+                        cmd.extend(["-r", str(int(self.rate))])
+                    cmd.extend(["--", text])
+                    proc = subprocess.Popen(cmd)
+                    with self._lock:
+                        if gen != self._drain_gen:
+                            # Interrupted before process was registered; stop immediately
+                            stale_proc = proc
+                        else:
+                            stale_proc = None
+                            self.current_process = proc
+                    if stale_proc is not None:
+                        self._stop_owned_process(stale_proc)
+                        return
+                    proc.wait()
+                    with self._lock:
+                        if gen != self._drain_gen or self.current_process is not proc:
+                            return
+                        self.current_process = None
+                        more = bool(self._speech_queue)
+                    if not more:
+                        self.bus.emit("TTS_END", {"request_id": req_id})
+                except Exception as e:
+                    logger.error("TTS chunk error: %s", e)
+                    with self._lock:
+                        if gen == self._drain_gen:
+                            self.current_process = None
+                            self._draining = False
                     self.bus.emit("TTS_END", {"request_id": req_id})
-            except Exception as e:
-                logger.error("TTS chunk error: %s", e)
-                with self._lock:
-                    self.current_process = None
+                    return
+        finally:
+            with self._lock:
+                if gen == self._drain_gen:
                     self._draining = False
-                self.bus.emit("TTS_END", {"request_id": req_id})
-                return
 
     def handle_speak(self, payload: Dict[str, Any]):
         text = payload.get("text")

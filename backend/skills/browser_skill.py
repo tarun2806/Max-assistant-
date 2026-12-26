@@ -3,6 +3,7 @@ import logging
 import urllib.parse
 from typing import Dict, Any
 from core.agent_bus import AgentBus
+from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
 
 logger = logging.getLogger("BROWSER_SKILL")
 
@@ -35,6 +36,23 @@ class BrowserSkill:
             })
             return
 
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="browser_skill",
+                action="open_url",
+                risk_level=RiskLevel.LOW,
+                target=raw_url,
+                session_id=str(payload.get("session_id") or ""),
+            )
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Opening external URLs is blocked by permission policy.",
+                "error": "permission_denied",
+                "request_id": payload.get("request_id"),
+            })
+            return
+
         logger.info("Browser: Opening URL -> %s", raw_url)
         webbrowser.open(raw_url)
 
@@ -46,6 +64,23 @@ class BrowserSkill:
     def handle_search(self, payload: Dict[str, Any]):
         query = payload.get("query")
         if not query: return
+
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="browser_skill",
+                action="search",
+                risk_level=RiskLevel.LOW,
+                target=str(query)[:120],
+                session_id=str(payload.get("session_id") or ""),
+            )
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "Browser search is blocked by permission policy.",
+                "error": "permission_denied",
+                "request_id": payload.get("request_id"),
+            })
+            return
         
         search_url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
         logger.info(f"🔍 Browser: Searching for -> {query}")

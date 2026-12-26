@@ -672,3 +672,75 @@ def test_macos_accessibility_chrome_tabs_and_screenshot_validation(monkeypatch, 
 
 
 
+
+
+def test_tts_stream_chunk_recovers_after_interrupt():
+    """Interrupting TTS_SPEAK_CHUNK must reset draining state so future chunks still play."""
+    import threading
+    import time
+    from unittest.mock import MagicMock, patch
+    from agents.tts_agent import TTSAgent
+
+    started = []
+    block_first = threading.Event()
+
+    class _FakeProc:
+        def __init__(self, idx):
+            self.idx = idx
+            self.terminated = False
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self.terminated = True
+            self._rc = -15
+            block_first.set()
+
+        def kill(self):
+            self._rc = -9
+            block_first.set()
+
+        def wait(self, timeout=None):
+            if self.idx == 0:
+                block_first.wait(timeout=2.0)
+            self._rc = 0 if self._rc is None else self._rc
+            return self._rc
+
+    bus = MagicMock()
+    bus.executor = MagicMock()
+    threads = []
+
+    def _submit(fn, *args):
+        t = threading.Thread(target=fn, args=args, daemon=True)
+        threads.append(t)
+        t.start()
+
+    bus.executor.submit.side_effect = _submit
+    agent = TTSAgent(bus)
+
+    def _fake_popen(cmd, **kw):
+        proc = _FakeProc(len(started))
+        started.append((cmd, proc))
+        return proc
+
+    with patch("agents.tts_agent.subprocess.Popen", side_effect=_fake_popen):
+        agent.handle_speak_chunk({"text": "First sentence.", "request_id": "tts-r1"})
+        deadline = time.time() + 2.0
+        while len(started) < 1 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(started) == 1
+
+        # Barge-in interrupt while first chunk is active
+        agent.handle_interrupt({})
+        assert started[0][1].terminated is True
+        threads[0].join(timeout=2.0)
+
+        # Next chunk MUST start and speak (not stall behind stuck _draining=True)
+        agent.handle_speak_chunk({"text": "Second sentence.", "request_id": "tts-r2"})
+        deadline = time.time() + 2.0
+        while len(started) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(started) == 2
+        threads[1].join(timeout=2.0)
