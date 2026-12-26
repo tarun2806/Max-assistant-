@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import time
 from typing import Dict, Any
 from core.agent_bus import AgentBus
@@ -23,9 +24,11 @@ class CognitionAgent:
         from core.semantic_memory import SemanticMemory
         self.semantic = SemanticMemory(storage_dir="backend/memory/vectors")
         
-        # Cancellation and Debounce
+        # Cancellation, deduplication, and debounce
         self.active_tasks: Dict[str, asyncio.Task] = {}
         self.last_request_time = 0.0
+        self._seen_request_ids: OrderedDict[str, float] = OrderedDict()
+        self._max_seen_requests = 256
         
         # 👁️ Vision Bridge: Passive perception storage
         self.latest_vision_signal = None
@@ -98,6 +101,16 @@ class CognitionAgent:
     def _start_thinking_task(self, payload: Dict[str, Any], is_background: bool = False):
         current_time = time.time()
         request_id = payload.get("request_id", "N/A")
+
+        # Duplicate execution guard for identical explicit request_ids
+        if request_id and request_id != "N/A":
+            rid = str(request_id)
+            if rid in self._seen_request_ids:
+                logger.info(f"CognitionAgent: Dropping duplicate request_id={rid}.", request_id=rid)
+                return
+            self._seen_request_ids[rid] = current_time
+            while len(self._seen_request_ids) > self._max_seen_requests:
+                self._seen_request_ids.popitem(last=False)
 
         # Debounce check (User only)
         if not is_background and (current_time - self.last_request_time < 0.5): # 500ms debounce
@@ -305,11 +318,14 @@ class CognitionAgent:
                     if rec.status.value == "pending":
                         rec = task_engine.run_task(rec.task_id, session_id=task_sid)
                     reply = self._format_task_reply(rec)
+                    approval_meta = self._task_approval_meta(rec)
                     self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
                     self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                         "text": reply,
                         "task_id": rec.task_id,
                         "task_status": rec.status.value,
+                        "task_session_id": task_sid,
+                        **approval_meta,
                         "request_id": request_id,
                     }, sender="cognition_agent")
                     return
@@ -440,6 +456,10 @@ class CognitionAgent:
             self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
             
             full_response = ""
+            tts_buf = ""
+            tts_streamed = False
+            import re as _re
+            _sent_re = _re.compile(r"(.{12,}?[.!?])(?:\s+|$)")
             
             # Stream the response with extra semantic context & bounded read-only personal memory
             from core.conversation_context import conversation_context
@@ -462,7 +482,20 @@ class CognitionAgent:
                 session_id=session_id,
             ):
                 full_response += chunk
+                tts_buf += chunk
                 self.bus.emit("RESPONSE_STREAM", {"chunk": chunk, "request_id": request_id}, sender="cognition_agent")
+                while True:
+                    m = _sent_re.match(tts_buf)
+                    if not m:
+                        break
+                    sentence = m.group(1).strip()
+                    tts_buf = tts_buf[m.end():]
+                    if sentence:
+                        tts_streamed = True
+                        self.bus.emit("TTS_SPEAK_CHUNK", {"text": sentence, "request_id": request_id}, sender="cognition_agent")
+
+            if tts_streamed and tts_buf.strip():
+                self.bus.emit("TTS_SPEAK_CHUNK", {"text": tts_buf.strip(), "request_id": request_id}, sender="cognition_agent")
 
             clean_response = full_response.strip()
             if not clean_response:
@@ -539,6 +572,19 @@ class CognitionAgent:
         finally:
             self.bus.emit("AGENT_STATUS", {"agent": "cognition", "status": "idle"})
             logger.info(f"🧠 CognitionAgent: Thinking session finalized for {request_id}")
+
+    @staticmethod
+    def _task_approval_meta(rec) -> Dict[str, Any]:
+        if rec.status.value != "awaiting_approval":
+            return {}
+        for step in getattr(rec, "steps", []) or []:
+            if getattr(step, "status", None) and step.status.value == "awaiting_approval" and getattr(step, "approval_token", None):
+                return {
+                    "approval_token": step.approval_token,
+                    "step_description": getattr(step, "description", "") or getattr(step, "tool_id", ""),
+                    "tool_id": getattr(step, "tool_id", ""),
+                }
+        return {}
 
     @staticmethod
     def _format_task_reply(rec) -> str:
@@ -619,11 +665,14 @@ class CognitionAgent:
         if rec.status.value == "pending":
             rec = task_engine.run_task(rec.task_id, session_id=task_sid)
         reply = self._format_task_reply(rec)
+        approval_meta = self._task_approval_meta(rec)
         self.bus.emit("RESPONSE_START", {"request_id": request_id}, sender="cognition_agent")
         self.bus.emit("AGENT_RESPONSE_COMPLETE", {
             "text": reply,
             "task_id": rec.task_id,
             "task_status": rec.status.value,
+            "task_session_id": task_sid,
+            **approval_meta,
             "source": "structured_reasoning_task",
             "request_id": request_id,
         }, sender="cognition_agent")

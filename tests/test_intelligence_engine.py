@@ -268,11 +268,12 @@ async def test_intent_router_single_pipeline_routing():
     assert mock_bus.emit.call_args[0][0] == "AGENT_RESPONSE_COMPLETE"
     assert mock_bus.emit.call_args[0][1]["unsupported"] is True
 
-    # Multi-step routes to PLAN_REQUEST
+    # Multi-step routes to authoritative REASONING_REQUEST with requires_planning=True
     mock_bus.emit.reset_mock()
     await router._async_route({"text": "open Safari and then check my notes", "request_id": "r4", "session_id": "sess_a"})
-    assert mock_bus.emit.call_args[0][0] == "PLAN_REQUEST"
+    assert mock_bus.emit.call_args[0][0] == "REASONING_REQUEST"
     assert mock_bus.emit.call_args[0][1]["session_id"] == "sess_a"
+    assert mock_bus.emit.call_args[0][1]["intent"]["requires_planning"] is True
 
     # Informational question routes to REASONING_REQUEST (not PLAN_REQUEST)
     mock_bus.emit.reset_mock()

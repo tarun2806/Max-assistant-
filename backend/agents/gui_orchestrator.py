@@ -348,6 +348,29 @@ class GUIOrchestrator:
         
         if not query:
             return
+
+        import hashlib
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        query_digest = hashlib.sha256(str(query).encode("utf-8")).hexdigest()[:12]
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="gui_orchestrator",
+                action="smart_search",
+                risk_level=RiskLevel.HIGH,
+                target=f"{app_name}:{query_digest}",
+                session_id=str(payload.get("session_id") or ""),
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": f"User confirmation is required before searching in {app_name}.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            return
         
         try:
             logger.info(f"🔍 Smart Search: '{query}' in {app_name}")
@@ -482,7 +505,30 @@ class GUIOrchestrator:
         content = payload.get("content")
         request_id = payload.get("request_id")
         
-        logger.info(f"📝 GUI Save Note: '{content}'")
+        logger.info("GUI Save Note requested (length=%d)", len(str(content or "")))
+
+        import hashlib
+        from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+        content_digest = hashlib.sha256(str(content or "").encode("utf-8")).hexdigest()[:12]
+        perm = permission_manager.check(
+            PermissionAction(
+                tool_id="gui_orchestrator",
+                action="save_note",
+                risk_level=RiskLevel.HIGH,
+                target=f"Notes:{content_digest}",
+                session_id=str(payload.get("session_id") or ""),
+                requires_confirmation=True,
+            ),
+            confirmation_token=payload.get("confirmation_token"),
+        )
+        if perm.decision != PermissionDecision.ALLOW:
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                "text": "User confirmation is required before creating and typing a note.",
+                "error": "confirmation_required",
+                "confirmation_token": perm.confirmation_token,
+                "request_id": request_id,
+            })
+            return
         
         try:
             # 1. Open App

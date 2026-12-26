@@ -44,42 +44,25 @@ class VisionServer:
             print("👁️ Vision MCP: OpenCV Missing.")
 
     def _initialize_neural_engine(self):
-        """Loads the pre-trained ONNX model (YOLOv5n - ultra compatible)"""
+        """Loads a locally installed ONNX model (YOLOv5n). Never auto-downloads weights."""
         base_dir = os.path.dirname(os.path.abspath(__file__))
         model_path = os.path.join(base_dir, "yolov5n.onnx")
-        
-        # Stable URL for YOLOv5n (High compatibility with OpenCV DNN)
-        url = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx"
-        
-        should_download = not os.path.exists(model_path)
-        if not should_download:
-            file_size = os.path.getsize(model_path)
-            if file_size < 1000000:
-                print(f"👁️ Vision MCP: Existing model file is too small ({file_size} bytes). Redownloading...")
-                should_download = True
 
-        if should_download:
-            print(f"👁️ Vision MCP: Downloading YOLOv5 Neural Weights from {url}...")
-            try:
-                r = requests.get(url, stream=True, timeout=60)
-                r.raise_for_status()
-                with open(model_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        f.write(chunk)
-                print("👁️ Vision MCP: Weights Downloaded Successfully.")
-            except Exception as e:
-                print(f"👁️ Vision MCP: Download Failed: {e}")
-                return
+        if not os.path.exists(model_path):
+            print("Vision MCP: Local model file missing (auto-download disabled by local-only policy).")
+            return
+        file_size = os.path.getsize(model_path)
+        if file_size < 1000000:
+            print(f"Vision MCP: Existing local model file is too small ({file_size} bytes); auto-download disabled.")
+            return
 
         try:
             self.net = cv2.dnn.readNetFromONNX(model_path)
             self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
             self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
-            print("👁️ Vision MCP: Neural Engine Initialized (YOLOv5 Mode).")
+            print("Vision MCP: Neural Engine Initialized (YOLOv5 Mode).")
         except Exception as e:
-            print(f"👁️ Vision MCP: Engine Load Error: {e}")
-            if os.path.exists(model_path):
-                os.remove(model_path)
+            print(f"Vision MCP: Engine Load Error: {e}")
 
     def capture_and_analyze(self) -> Dict[str, any]:
         """Snaps a photo from the camera and analyzes it"""

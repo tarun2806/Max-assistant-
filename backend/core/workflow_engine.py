@@ -92,8 +92,23 @@ class WorkflowEngine:
             logger.info(f"  👉 Step: {step_name} [{action}]")
             
             try:
+                from core.permissions import PermissionAction, PermissionDecision, RiskLevel, permission_manager
+
                 # Map actions to Bus Events using standardized producer/consumer payloads
                 if action == "open_app":
+                    app_target = str(params.get("app_name") or params.get("app") or "").strip()
+                    perm = permission_manager.check(
+                        PermissionAction(
+                            tool_id="workflow_engine",
+                            action="open_app",
+                            risk_level=RiskLevel.LOW,
+                            target=app_target,
+                        )
+                    )
+                    if perm.decision != PermissionDecision.ALLOW:
+                        logger.warning("Workflow step '%s' blocked by permission policy: %s", step_name, perm.reason)
+                        bus.emit("WORKFLOW_ERROR", {"id": workflow_id, "error": perm.reason})
+                        return
                     bus.emit("OPEN_APP", {"app": params.get("app_name") or params.get("app")})
 
                 elif action == "tts_speak":
@@ -103,6 +118,19 @@ class WorkflowEngine:
                     })
 
                 elif action == "search_web":
+                    query_target = str(params.get("query") or "").strip()
+                    perm = permission_manager.check(
+                        PermissionAction(
+                            tool_id="workflow_engine",
+                            action="search_web",
+                            risk_level=RiskLevel.READ_ONLY,
+                            target=query_target,
+                        )
+                    )
+                    if perm.decision != PermissionDecision.ALLOW:
+                        logger.warning("Workflow step '%s' blocked by permission policy: %s", step_name, perm.reason)
+                        bus.emit("WORKFLOW_ERROR", {"id": workflow_id, "error": perm.reason})
+                        return
                     bus.emit("EXECUTE_COMMAND_AGENT", {
                         "action": "search_web",
                         "params": {"query": params.get("query")},

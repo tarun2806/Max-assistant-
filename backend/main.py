@@ -338,13 +338,18 @@ def initialize_swarm():
         kernel_state.set_state(SystemState.CONNECTING)
 
         from core.intent_router import IntentRouter
-        from core.planner_agent import PlannerAgent
-        from core.execution_engine import ExecutionEngine
 
         IntentRouter(bus)
-        PlannerAgent(bus, brain)
-        ExecutionEngine(bus)
-        log.info("📡 Core Infrastructure: Online")
+        if os.getenv("MAX_ENABLE_LEGACY_PLANNER") == "1":
+            from core.planner_agent import PlannerAgent
+            from core.execution_engine import ExecutionEngine
+
+            PlannerAgent(bus, brain)
+            ExecutionEngine(bus)
+            log.warning("Legacy PlannerAgent/ExecutionEngine enabled via MAX_ENABLE_LEGACY_PLANNER=1.")
+        else:
+            log.info("Legacy PlannerAgent/ExecutionEngine disabled (AutonomousTaskEngine is authoritative).")
+        log.info("Core Infrastructure: Online")
 
         def init_agent(name, factory_func):
             try:
@@ -401,7 +406,6 @@ def initialize_swarm():
             "image_gen": lambda: ImageGenerationAgent(bus),
             "presentation": lambda: PresentationGenAgent(bus, brain),
             "ml_predictor": lambda: MLPredictorAgent(bus),
-            "gui_orchestrator": lambda: GUIOrchestrator(bus),
             "skills_bundle": lambda: init_skill_bundle(
                 [
                     ("app_skill", lambda: AppSkill(bus)),
@@ -416,6 +420,12 @@ def initialize_swarm():
                 registry=lifecycle.registry,
             ),
         }
+
+        if os.getenv("MAX_ENABLE_LEGACY_GUI_ORCHESTRATOR") == "1":
+            critical_agents["gui_orchestrator"] = lambda: GUIOrchestrator(bus)
+            log.warning("Legacy GUIOrchestrator enabled via MAX_ENABLE_LEGACY_GUI_ORCHESTRATOR=1.")
+        else:
+            log.info("Legacy GUIOrchestrator disabled (NativeAX/AutonomousTaskEngine is authoritative).")
 
         required_agents = {"cognition", "command", "memory", "tts"}
         failed_required = []

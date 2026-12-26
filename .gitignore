@@ -44,6 +44,7 @@ backend/memory/long_term.json
 backend/memory/.vault_key
 backend/data/*.db
 backend/memory/*.db
+backend/data/vision_cache/
 *.db-wal
 *.db-shm
 *.db-journal

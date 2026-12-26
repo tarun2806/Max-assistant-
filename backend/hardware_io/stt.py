@@ -30,6 +30,7 @@ class STTEngine:
                 device="cpu",
                 compute_type="int8",
                 download_root=str(MODELS_DIR / "whisper"),
+                local_files_only=True,
             )
             logger.info("STT Engine: Model Loaded.")
         except Exception as e:

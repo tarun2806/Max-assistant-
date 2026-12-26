@@ -119,9 +119,41 @@ const PanelHeader = ({ icon: Icon, title, rightText }) => (
     </div>
 );
 
-const CameraFeed = memo(({ videoRef, isActive }) => (
+const CameraFeed = memo(({ videoRef, isActive, onInspectCamera, inspecting, followMe, onToggleFollow, vlmBadge }) => (
     <div className="flex flex-col h-[240px] mb-6">
-        <PanelHeader icon={Eye} title="VISUAL INPUT" rightText={isActive ? "LIVE" : "OFFLINE"} />
+        <PanelHeader
+            icon={Eye}
+            title="VISUAL INPUT"
+            rightText={
+                isActive ? (
+                    <div className="flex items-center gap-1.5">
+                        {vlmBadge && (
+                            <span className="px-1 py-0.5 rounded bg-white/5 text-[8px] text-white/55 font-mono">
+                                {vlmBadge}
+                            </span>
+                        )}
+                        <button
+                            onClick={onToggleFollow}
+                            title="Opt-in motion-gated Follow Me mode (every 5s when motion detected)"
+                            className={`px-1.5 py-0.5 rounded border transition-colors ${
+                                followMe
+                                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                                    : 'bg-white/5 border-white/10 text-white/55 hover:text-white'
+                            }`}
+                        >
+                            {followMe ? 'FOLLOW ON' : 'FOLLOW'}
+                        </button>
+                        <button
+                            onClick={onInspectCamera}
+                            disabled={inspecting}
+                            className="px-1.5 py-0.5 rounded bg-[#d4af37]/15 border border-[#d4af37]/40 text-[#d4af37] hover:bg-[#d4af37]/25 disabled:opacity-40 transition-colors"
+                        >
+                            {inspecting ? 'SCAN...' : 'INSPECT'}
+                        </button>
+                    </div>
+                ) : "OFFLINE"
+            }
+        />
         <div className="flex-1 relative bg-black rounded-lg overflow-hidden border border-white/10">
             {isActive ? (
                  <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
@@ -207,7 +239,7 @@ const TopProcesses = memo(({ apps }) => {
     );
 });
 
-const Transcript = memo(({ messages, scrollRef, inputText, setInputText, executeCommand }) => (
+const Transcript = memo(({ messages, scrollRef, inputText, setInputText, executeCommand, onApproveInline, onCancelInline }) => (
     <div className="flex flex-col h-full">
         <PanelHeader icon={Terminal} title="TRANSCRIPT" rightText="LOG_ACTIVE" />
         
@@ -224,12 +256,28 @@ const Transcript = memo(({ messages, scrollRef, inputText, setInputText, execute
                     key={msg.id}
                     className={`flex flex-col gap-1 ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
                 >
-                    <div className={`p-3 rounded-xl max-w-[90%] text-sm leading-relaxed ${
+                    <div className={`p-3 rounded-xl max-w-[90%] text-sm leading-relaxed break-words [overflow-wrap:anywhere] ${
                         msg.sender === 'user' 
                             ? 'bg-white/10 text-white rounded-br-none border border-white/5' 
                             : 'bg-[#d4af37]/10 text-[#d4af37] rounded-bl-none border border-[#d4af37]/20'
                     }`}>
-                        {msg.text}
+                        <div>{msg.text}</div>
+                        {msg.pendingTask && msg.pendingTask.status === 'awaiting_approval' && msg.pendingTask.approvalToken && (
+                            <div className="flex items-center gap-2 mt-2.5 pt-2 border-t border-[#d4af37]/20">
+                                <button
+                                    onClick={() => onApproveInline(msg.id, msg.pendingTask)}
+                                    className="px-3 py-1 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold tracking-widest uppercase hover:bg-emerald-500/30 transition-colors"
+                                >
+                                    Approve
+                                </button>
+                                <button
+                                    onClick={() => onCancelInline(msg.id, msg.pendingTask)}
+                                    className="px-3 py-1 rounded bg-red-500/15 border border-red-400/30 text-red-300 text-[10px] font-bold tracking-widest uppercase hover:bg-red-500/25 transition-colors"
+                                >
+                                    Cancel
+                                </button>
+                            </div>
+                        )}
                     </div>
                     <span className="text-[8px] font-mono text-white/20 uppercase tracking-wider px-1">
                         {msg.timestamp} • {msg.sender === 'user' ? 'CMD' : 'REQ'}
@@ -438,6 +486,9 @@ const Home = () => {
     const [isRecording, setIsRecording] = useState(false);
     const [isCameraActive, setIsCameraActive] = useState(false);
     const [cameraStream, setCameraStream] = useState(null);
+    const [cameraInspecting, setCameraInspecting] = useState(false);
+    const [followMeActive, setFollowMeActive] = useState(false);
+    const [cameraVlmBadge, setCameraVlmBadge] = useState('');
     const [isBooting, setIsBooting] = useState(true);
     
     // Refs
@@ -448,6 +499,15 @@ const Home = () => {
     const videoRef = useRef(null);
     const scrollRef = useRef(null);
     const recognitionRef = useRef(null);
+    const keepListeningRef = useRef(false);
+    const isSpeakingRef = useRef(false);
+    const suppressMicUntilRef = useRef(0);
+    const lastAssistantTextRef = useRef('');
+    const micResumeTimerRef = useRef(null);
+    const sessionIdRef = useRef(null);
+    const cameraInspectingRef = useRef(false);
+    const lastMotionFrameRef = useRef(null);
+    const [micRestartTick, setMicRestartTick] = useState(0);
 
     const getUniqueId = useCallback(() => {
         msgIdCounter.current += 1;
@@ -490,7 +550,13 @@ const Home = () => {
 
     useEffect(() => {
         const timer = setTimeout(() => setIsBooting(false), 3000);
-        return () => { clearTimeout(timer); if (streamRaf.current) cancelAnimationFrame(streamRaf.current); };
+        return () => {
+            clearTimeout(timer);
+            keepListeningRef.current = false;
+            if (micResumeTimerRef.current) clearTimeout(micResumeTimerRef.current);
+            try { recognitionRef.current?.stop(); } catch { /* ignore */ }
+            if (streamRaf.current) cancelAnimationFrame(streamRaf.current);
+        };
     }, []);
 
     // --- ACTIONS ---
@@ -499,7 +565,10 @@ const Home = () => {
         const timestamp = new Date().toLocaleTimeString();
         setMessages(prev => [...prev, { id: getUniqueId(), text, sender: 'user', timestamp }]);
         setInputText("");
-        try { await axios.post(`${API_BASE_URL}/input`, { text }); }
+        if (!sessionIdRef.current) {
+            sessionIdRef.current = `ui_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        }
+        try { await axios.post(`${API_BASE_URL}/input`, { text, session_id: sessionIdRef.current }); }
         catch (err) {
             const status = err?.response?.status;
             const msg = (status === 401 || status === 403)
@@ -508,6 +577,111 @@ const Home = () => {
             setMessages(prev => [...prev, { id: getUniqueId(), text: msg, sender: 'assistant', isError: true }]);
         }
     }, [getUniqueId]);
+
+    const captureAndAnalyzeCamera = useCallback(async (question = '', requestId = '', mode = 'ask') => {
+        const video = videoRef.current;
+        if (!isCameraActive || !video || video.readyState < 2 || !video.videoWidth) {
+            if (mode !== 'follow') {
+                setMessages(prev => [...prev, {
+                    id: requestId || getUniqueId(),
+                    reqId: requestId || undefined,
+                    text: "Your camera is currently off. Click the camera button to turn it on, then ask me what you see.",
+                    sender: 'assistant',
+                    timestamp: new Date().toLocaleTimeString(),
+                    isFinal: true,
+                }]);
+            }
+            return;
+        }
+        if (cameraInspectingRef.current) return;
+        cameraInspectingRef.current = true;
+        setCameraInspecting(true);
+        try {
+            const canvas = document.createElement('canvas');
+            const maxDim = mode === 'follow' ? 640 : 960;
+            const scale = Math.min(1, maxDim / video.videoWidth);
+            canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+            canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+            if (!blob) throw new Error('snapshot_failed');
+
+            const form = new FormData();
+            form.append('image', blob, 'camera_frame.jpg');
+            form.append('mode', mode);
+            if (question) form.append('question', question);
+            if (requestId) form.append('request_id', requestId);
+            if (sessionIdRef.current) form.append('session_id', sessionIdRef.current);
+
+            const res = await axios.post(`${API_BASE_URL}/vision/camera/analyze`, form, { timeout: 60000 });
+            if (res.data?.throttled && mode === 'follow') {
+                setFollowMeActive(false);
+                setCameraVlmBadge('PAUSED');
+            }
+            if (!res.data?.ok && mode !== 'follow') {
+                setMessages(prev => [...prev, {
+                    id: requestId || getUniqueId(),
+                    reqId: requestId || undefined,
+                    text: res.data?.answer || 'Could not analyze camera frame.',
+                    sender: 'assistant',
+                    timestamp: new Date().toLocaleTimeString(),
+                    isFinal: true,
+                }]);
+            }
+        } catch {
+            if (mode !== 'follow') {
+                setMessages(prev => [...prev, {
+                    id: requestId || getUniqueId(),
+                    reqId: requestId || undefined,
+                    text: 'Camera analysis failed. Make sure the backend is running.',
+                    sender: 'assistant',
+                    timestamp: new Date().toLocaleTimeString(),
+                    isFinal: true,
+                }]);
+            }
+        } finally {
+            cameraInspectingRef.current = false;
+            setCameraInspecting(false);
+        }
+    }, [isCameraActive, getUniqueId]);
+
+    // Motion-gated Follow Me loop (opt-in only; off by default; 160x90 lightweight diff every 5s)
+    useEffect(() => {
+        if (!isCameraActive || !followMeActive) {
+            lastMotionFrameRef.current = null;
+            return;
+        }
+        const timer = setInterval(() => {
+            const video = videoRef.current;
+            if (!video || video.readyState < 2 || !video.videoWidth || cameraInspectingRef.current) return;
+            const probe = document.createElement('canvas');
+            probe.width = 160;
+            probe.height = 90;
+            const pctx = probe.getContext('2d', { willReadFrequently: true });
+            pctx.drawImage(video, 0, 0, 160, 90);
+            const data = pctx.getImageData(0, 0, 160, 90).data;
+            const gray = new Uint8Array(160 * 90);
+            for (let i = 0, j = 0; i < data.length; i += 4, j += 1) {
+                gray[j] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+            }
+            const prev = lastMotionFrameRef.current;
+            lastMotionFrameRef.current = gray;
+            if (!prev) {
+                captureAndAnalyzeCamera('', '', 'follow');
+                return;
+            }
+            let diffSum = 0;
+            for (let i = 0; i < gray.length; i += 1) {
+                diffSum += Math.abs(gray[i] - prev[i]);
+            }
+            const meanDiff = diffSum / gray.length;
+            if (meanDiff >= 12.0) {
+                captureAndAnalyzeCamera('', '', 'follow');
+            }
+        }, 5000);
+        return () => clearInterval(timer);
+    }, [isCameraActive, followMeActive, captureAndAnalyzeCamera]);
 
     const handleWsMessage = useCallback((data) => {
         const { type, payload, seq_id } = data;
@@ -521,80 +695,244 @@ const Home = () => {
             case 'TELEMETRY_UPDATE': updateTelemetry({ cpu: Math.round(payload.cpu_percent || 0), ram: Math.round(payload.ram_percent || 45), battery: payload.battery }); break;
             case 'RESPONSE_STREAM': bufferStreamChunk(resId, payload.chunk); break;
             case 'AUDIO_LEVEL': updateAudioLevel(payload.level || 0); break;
-            case 'INTERACTION_FINAL':
+            case 'TTS_START':
+                isSpeakingRef.current = true;
+                if (micResumeTimerRef.current) {
+                    clearTimeout(micResumeTimerRef.current);
+                    micResumeTimerRef.current = null;
+                }
+                if (recognitionRef.current) {
+                    try { recognitionRef.current.stop(); } catch { /* ignore */ }
+                    recognitionRef.current = null;
+                }
+                break;
+            case 'TTS_END':
+                isSpeakingRef.current = false;
+                suppressMicUntilRef.current = Date.now() + 1200;
+                if (keepListeningRef.current) {
+                    if (micResumeTimerRef.current) clearTimeout(micResumeTimerRef.current);
+                    micResumeTimerRef.current = setTimeout(() => {
+                        micResumeTimerRef.current = null;
+                        if (keepListeningRef.current && !isSpeakingRef.current && !recognitionRef.current) {
+                            setMicRestartTick((t) => t + 1);
+                        }
+                    }, 1250);
+                }
+                break;
+            case 'INTERACTION_FINAL': {
+                if (payload?.text) {
+                    lastAssistantTextRef.current = String(payload.text).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+                }
+                const meta = payload?.payload || payload || {};
+                const taskMeta = (meta?.task_id && meta?.task_status === 'awaiting_approval' && meta?.approval_token)
+                    ? {
+                        taskId: meta.task_id,
+                        status: meta.task_status,
+                        approvalToken: meta.approval_token,
+                        sessionId: meta.task_session_id || '',
+                        stepDescription: meta.step_description || '',
+                    }
+                    : null;
                 setMessages(prev => {
                     const targetIdx = prev.findLastIndex(m => m.reqId === resId || (m.sender === 'assistant' && !m.isFinal));
                     if (targetIdx !== -1) {
                         const newMessages = [...prev];
-                        newMessages[targetIdx] = { ...newMessages[targetIdx], id: resId, reqId: resId, text: payload.text || newMessages[targetIdx].text, isFinal: true };
+                        newMessages[targetIdx] = {
+                            ...newMessages[targetIdx],
+                            id: resId,
+                            reqId: resId,
+                            text: payload.text || newMessages[targetIdx].text,
+                            pendingTask: taskMeta || newMessages[targetIdx].pendingTask,
+                            isFinal: true,
+                        };
                         return newMessages;
                     }
-                    return [...prev, { id: resId, reqId: resId, text: payload.text || "", sender: 'assistant', isFinal: true }];
+                    return [...prev, {
+                        id: resId,
+                        reqId: resId,
+                        text: payload.text || "",
+                        sender: 'assistant',
+                        timestamp: new Date().toLocaleTimeString(),
+                        pendingTask: taskMeta,
+                        isFinal: true,
+                    }];
                 });
+                break;
+            }
+            case 'CAMERA_ANALYZE_REQUEST':
+                captureAndAnalyzeCamera(payload?.question || '', resId || '');
                 break;
             case 'UI_CAMERA_CONTROL':
                 if (payload.action === 'on' && !isCameraActive) navigator.mediaDevices.getUserMedia({ video: { width: 1920, height: 1080 } }).then(s => { setCameraStream(s); setIsCameraActive(true); }).catch(console.error);
                 else if (payload.action === 'off' && isCameraActive) { if (cameraStream) cameraStream.getTracks().forEach(t => t.stop()); setCameraStream(null); setIsCameraActive(false); }
                 break;
         }
-    }, [updateKernelState, updateTelemetry, updateAudioLevel, bufferStreamChunk, applyWsVoiceState, isCameraActive, cameraStream]);
+    }, [updateKernelState, updateTelemetry, updateAudioLevel, bufferStreamChunk, applyWsVoiceState, isCameraActive, cameraStream, captureAndAnalyzeCamera]);
 
     const toggleCamera = useCallback(async () => {
         if (isCameraActive) {
+            setFollowMeActive(false);
+            setCameraVlmBadge('');
+            lastMotionFrameRef.current = null;
             if (cameraStream) cameraStream.getTracks().forEach(t => t.stop());
             setCameraStream(null); setIsCameraActive(false);
+            if (sessionIdRef.current) {
+                axios.delete(`${API_BASE_URL}/vision/camera/session`, {
+                    params: { session_id: sessionIdRef.current },
+                    timeout: 3000,
+                }).catch(() => {});
+            }
         } else {
-            try { const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1920, height: 1080 } }); setCameraStream(stream); setIsCameraActive(true); }
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1920, height: 1080 } });
+                setCameraStream(stream);
+                setIsCameraActive(true);
+                axios.get(`${API_BASE_URL}/vision/camera/status`, { timeout: 4000 })
+                    .then((res) => {
+                        const d = res.data;
+                        if (d?.thermal_policy?.allow_inference === false) setCameraVlmBadge('PAUSED');
+                        else if (d?.tier1_vlm?.available) setCameraVlmBadge('VLM');
+                        else if (d?.tier0_apple_vision) setCameraVlmBadge('OCR');
+                    })
+                    .catch(() => {});
+            }
             catch (err) { console.error(err); }
         }
     }, [isCameraActive, cameraStream]);
 
+    const handleApproveInline = useCallback(async (msgId, pendingTask) => {
+        try {
+            const res = await axios.post(
+                `${API_BASE_URL}/tasks/${pendingTask.taskId}/approve`,
+                {
+                    confirmation_token: pendingTask.approvalToken,
+                    session_id: pendingTask.sessionId || undefined,
+                },
+                { timeout: 30000 }
+            );
+            const task = res.data?.task;
+            const summary = task?.final_summary || `Task ${pendingTask.taskId} ${task?.status || 'completed'}.`;
+            setMessages(prev => prev.map(m =>
+                m.id === msgId
+                    ? { ...m, text: summary, pendingTask: null }
+                    : m
+            ));
+            refreshTasks();
+        } catch (err) {
+            const detail = err?.response?.data?.detail || 'Approval failed.';
+            setMessages(prev => prev.map(m =>
+                m.id === msgId
+                    ? { ...m, text: `${m.text} (${detail})`, pendingTask: null }
+                    : m
+            ));
+        }
+    }, [refreshTasks]);
+
+    const handleCancelInline = useCallback(async (msgId, pendingTask) => {
+        try {
+            await axios.post(
+                `${API_BASE_URL}/tasks/${pendingTask.taskId}/cancel`,
+                { session_id: pendingTask.sessionId || undefined },
+                { timeout: 10000 }
+            );
+            setMessages(prev => prev.map(m =>
+                m.id === msgId
+                    ? { ...m, text: `Cancelled task ${pendingTask.taskId}.`, pendingTask: null }
+                    : m
+            ));
+            refreshTasks();
+        } catch {
+            setMessages(prev => prev.map(m =>
+                m.id === msgId
+                    ? { ...m, text: `Could not cancel task ${pendingTask.taskId}.`, pendingTask: null }
+                    : m
+            ));
+        }
+    }, [refreshTasks]);
+
+    const startContinuousRecognition = useCallback(() => {
+        const SpeechWithPolyfill = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechWithPolyfill) return alert("Voice unsupported.");
+        const launch = () => {
+            if (!keepListeningRef.current || isSpeakingRef.current || recognitionRef.current) return;
+            const recognition = new SpeechWithPolyfill();
+            recognition.continuous = true;
+            recognition.interimResults = false;
+            recognition.maxAlternatives = 1;
+            recognition.onstart = () => setIsRecording(true);
+            recognition.onresult = (e) => {
+                const chunks = [];
+                for (let i = e.resultIndex || 0; i < e.results.length; i += 1) {
+                    const res = e.results[i];
+                    if (res && res.isFinal && res[0]?.transcript) {
+                        chunks.push(res[0].transcript.trim());
+                    }
+                }
+                let finalTranscript = chunks.join(' ').trim();
+                if (!finalTranscript) return;
+                // Half-duplex echo guard: ignore microphone input while MAX is speaking or in tail cooldown
+                if (isSpeakingRef.current || Date.now() < suppressMicUntilRef.current) return;
+                // Secondary self-echo filter: drop multi-word utterances that match MAX's last spoken reply
+                const normalizedInput = finalTranscript.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+                const lastSpoken = lastAssistantTextRef.current;
+                if (lastSpoken && normalizedInput.split(' ').length >= 4 && lastSpoken.includes(normalizedInput)) {
+                    return;
+                }
+                // Strip leading wake phrase ("hey max" / "hi max") so wake + command runs directly
+                const wakeOnly = /^\s*(?:hey|hi|hello)\s+max[.,!?\s]*$/i.test(finalTranscript);
+                if (!wakeOnly) {
+                    finalTranscript = finalTranscript.replace(/^\s*(?:hey|hi|hello)\s+max[.,!?\s]+/i, '').trim();
+                }
+                if (finalTranscript) executeCommand(finalTranscript);
+            };
+            recognition.onerror = (ev) => {
+                if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
+                    keepListeningRef.current = false;
+                    recognitionRef.current = null;
+                    setIsRecording(false);
+                }
+            };
+            recognition.onend = () => {
+                recognitionRef.current = null;
+                if (keepListeningRef.current && !isSpeakingRef.current) {
+                    const waitMs = Math.max(250, suppressMicUntilRef.current - Date.now());
+                    setTimeout(launch, waitMs);
+                } else if (!keepListeningRef.current) {
+                    setIsRecording(false);
+                }
+            };
+            recognitionRef.current = recognition;
+            try {
+                recognition.start();
+            } catch {
+                recognitionRef.current = null;
+                if (!keepListeningRef.current) setIsRecording(false);
+            }
+        };
+        launch();
+    }, [executeCommand]);
+
+    useEffect(() => {
+        if (micRestartTick > 0 && keepListeningRef.current && !isSpeakingRef.current && !recognitionRef.current) {
+            startContinuousRecognition();
+        }
+    }, [micRestartTick, startContinuousRecognition]);
+
     const toggleVoice = useCallback(() => {
-        if (isRecording || recognitionRef.current) {
+        if (keepListeningRef.current || isRecording || recognitionRef.current) {
+            keepListeningRef.current = false;
+            if (micResumeTimerRef.current) {
+                clearTimeout(micResumeTimerRef.current);
+                micResumeTimerRef.current = null;
+            }
             try { recognitionRef.current?.stop(); } catch { /* ignore */ }
             recognitionRef.current = null;
             setIsRecording(false);
             return;
         }
-        const SpeechWithPolyfill = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SpeechWithPolyfill) return alert("Voice unsupported.");
-        const recognition = new SpeechWithPolyfill();
-        let sent = false;
-        recognition.continuous = false;
-        recognition.interimResults = false;
-        recognition.maxAlternatives = 1;
-        recognition.onstart = () => setIsRecording(true);
-        recognition.onresult = (e) => {
-            if (sent) return;
-            const chunks = [];
-            for (let i = e.resultIndex || 0; i < e.results.length; i += 1) {
-                const res = e.results[i];
-                if (res && res.isFinal && res[0]?.transcript) {
-                    chunks.push(res[0].transcript.trim());
-                }
-            }
-            const finalTranscript = chunks.join(' ').trim();
-            if (!finalTranscript) return;
-            sent = true;
-            executeCommand(finalTranscript);
-            try { recognition.stop(); } catch { /* ignore */ }
-        };
-        recognition.onerror = () => {
-            recognitionRef.current = null;
-            setIsRecording(false);
-        };
-        recognition.onend = () => {
-            recognitionRef.current = null;
-            setIsRecording(false);
-        };
-        recognitionRef.current = recognition;
-        try {
-            recognition.start();
-        } catch {
-            recognitionRef.current = null;
-            setIsRecording(false);
-        }
-    }, [isRecording, executeCommand]);
+        keepListeningRef.current = true;
+        startContinuousRecognition();
+    }, [isRecording, startContinuousRecognition]);
 
     useWebSocket(WS_URL, HEALTH_URL, WS_TICKET_URL, handleWsMessage);
 
@@ -619,7 +957,15 @@ const Home = () => {
             }
             LeftPanelContent={
                 <>
-                    <CameraFeed videoRef={videoRef} isActive={isCameraActive} />
+                    <CameraFeed
+                        videoRef={videoRef}
+                        isActive={isCameraActive}
+                        inspecting={cameraInspecting}
+                        followMe={followMeActive}
+                        vlmBadge={cameraVlmBadge}
+                        onToggleFollow={() => setFollowMeActive((prev) => !prev)}
+                        onInspectCamera={() => captureAndAnalyzeCamera('what do you see?')}
+                    />
                     <SystemMetrics />
                     <TopProcesses apps={sysOverview?.applications?.running} />
                 </>
@@ -1217,6 +1563,8 @@ const Home = () => {
                     inputText={inputText}
                     setInputText={setInputText}
                     executeCommand={executeCommand}
+                    onApproveInline={handleApproveInline}
+                    onCancelInline={handleCancelInline}
                 />
             }
         />

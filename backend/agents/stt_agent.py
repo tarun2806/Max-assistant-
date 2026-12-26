@@ -34,8 +34,14 @@ class STTAgent:
 
         try:
             logger.info(f"🧠 Loading Whisper model: {model_size}")
-            # Ensure model downloads to local cache
-            self.model = WhisperModel(model_size, device="cpu", compute_type="int8", download_root="./models/whisper")
+            # Local-only: never auto-download model weights at runtime
+            self.model = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                download_root="./models/whisper",
+                local_files_only=True,
+            )
             logger.info("✅ STT Agent ready")
         except Exception as e:
             logger.error(f"❌ STT Init Failed: {e}")

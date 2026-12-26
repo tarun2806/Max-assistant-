@@ -1096,9 +1096,105 @@ def test_phase9g11_native_ax_adapter_availability_and_guards(monkeypatch):
     assert {"AXButton", "AXTextField", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXMenuButton"} == SUPPORTED_AX_ROLES
 
 
+def test_camera_intelligence_phase2a_session_thermal_and_vlm(tmp_path):
+    from core.vision.engine import (
+        LocalVisionProvider,
+        VisualSessionMemory,
+        analyze_camera_frame,
+    )
+
+    # 1. Thermal pause blocks frame analysis honestly
+    paused = analyze_camera_frame(
+        b"\xff\xd8\xff\xe0" + b"\x00" * 32,
+        resource_policy_fn=lambda: {"allow_inference": False, "reason": "Thermal pressure is 'serious'."},
+    )
+    assert paused["ok"] is False and paused["throttled"] is True
+    assert "thermal" in paused["error"].lower()
+
+    # 2. Invalid bytes rejected safely without raising
+    bad = analyze_camera_frame(
+        b"not an image at all",
+        resource_policy_fn=lambda: {"allow_inference": True},
+    )
+    assert bad["ok"] is False and "unsupported" in bad["error"].lower()
+
+    # 3. VisualSessionMemory isolates sessions, caps length, never keeps raw bytes, and clears cleanly
+    mem = VisualSessionMemory(max_items_per_session=3, ttl_s=60.0)
+    for idx in range(5):
+        mem.record("sess_a", {"summary": f"obs_{idx}", "top_labels": ["cup"], "engine": "apple_vision_local"})
+    mem.record("sess_b", {"summary": "other_session", "top_labels": ["book"]})
+
+    a_items = mem.get_recent("sess_a")
+    b_items = mem.get_recent("sess_b")
+    assert [x["summary"] for x in a_items] == ["obs_2", "obs_3", "obs_4"]
+    assert [x["summary"] for x in b_items] == ["other_session"]
+    assert all("data" not in x and "image" not in x for x in a_items)
+    assert mem.clear("sess_a") == 3
+    assert mem.get_recent("sess_a") == []
+    assert mem.active_session_count() == 1
+    assert mem.clear_all() == 1
+    assert mem.active_session_count() == 0
+
+    # 4. LocalVisionProvider honestly reports unavailable when no VLM+mmproj installed,
+    #    discovers a valid Moondream2 pair, and unloads the text LLM before loading.
+    vlm = LocalVisionProvider(models_dir=tmp_path)
+    assert vlm.status()["available"] is False
+    assert vlm.status()["local_only"] is True
+
+    (tmp_path / "moondream2-text-model-f16.gguf").write_bytes(b"GGUF" + b"\x00" * 24)
+    (tmp_path / "moondream2-mmproj-f16.gguf").write_bytes(b"GGUF" + b"\x00" * 24)
+    st = vlm.status()
+    assert st["available"] is True and st["handler"] == "MoondreamChatHandler"
+
+    events = []
+
+    class _FakeMgr:
+        def resource_policy(self):
+            return {"allow_inference": True}
+
+        def unload(self):
+            events.append("unloaded_text_llm")
+            return True
+
+    vlm_with_mgr = LocalVisionProvider(models_dir=tmp_path, manager=_FakeMgr())
+    vlm_with_mgr.prepare_exclusive_load()
+    assert events == ["unloaded_text_llm"]
 
 
+def test_camera_status_and_session_endpoints():
+    from fastapi.testclient import TestClient
+    from api.http_server import app, verify_token
+    from core.vision.engine import visual_session_memory
+
+    app.dependency_overrides[verify_token] = lambda: True
+    client = TestClient(app)
+    try:
+        st_res = client.get("/vision/camera/status")
+        assert st_res.status_code == 200
+        body = st_res.json()
+        assert body["ok"] is True and body["local_only"] is True
+        assert "tier0_apple_vision" in body and "tier1_vlm" in body
+
+        visual_session_memory.record("test_cam_sid", {"summary": "saw a mug", "top_labels": ["mug"]})
+        del_res = client.delete("/vision/camera/session", params={"session_id": "test_cam_sid"})
+        assert del_res.status_code == 200 and del_res.json()["cleared"] == 1
+        assert visual_session_memory.get_recent("test_cam_sid") == []
+    finally:
+        app.dependency_overrides.clear()
 
 
+def test_camera_routing_separates_query_from_control():
+    import asyncio
+    from core.llm_engine.local_brain import MaxBrain
 
+    async def _run():
+        mb = MaxBrain()
+        assert await mb.classify_intent("what can u see in camera") == "CAMERA_QUERY"
+        assert await mb.classify_intent("can u access the camera?") == "CAMERA_QUERY"
+        assert await mb.classify_intent("what am i holding") == "CAMERA_QUERY"
+        assert await mb.classify_intent("read this") == "CAMERA_QUERY"
+        assert await mb.classify_intent("turn on camera") == "CAMERA_CONTROL"
+        assert await mb.classify_intent("stop camera") == "CAMERA_CONTROL"
+
+    asyncio.run(_run())
 

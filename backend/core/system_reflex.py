@@ -119,6 +119,11 @@ REFLEX_REGISTRY = {
         "keywords": ["stop", "quiet", "silence"],
         "handler": lambda p: "Acknowledged. Silencing all output."
     },
+    "TAKE_SCREENSHOT": {
+        "patterns": [r"^(?:take|capture)\s+(?:a\s+)?screen\s*shot$", r"^screen\s*shot$"],
+        "keywords": ["screenshot", "screen shot"],
+        "is_action": True
+    },
     "FAREWELL": {
         "patterns": [r"\b(bye|goodbye|see you|later|exit|quit)\b"],
         "keywords": ["bye", "goodbye", "exit", "quit", "later"],
@@ -130,7 +135,7 @@ REFLEX_REGISTRY = {
         ])
     },
     "GREETING": {
-        "patterns": [r"\b(hi|hello|hey|greetings|morning|evening|yo)\b"],
+        "patterns": [r"^\s*(?:hi|hello|hey|greetings|good\s+morning|good\s+evening|yo)(?:\s+max)?[!.?]*\s*$"],
         "keywords": ["hi", "hello", "hey", "greeting"],
         "handler": lambda p: random.choice([
             "Greetings, Sir.", 

@@ -105,8 +105,10 @@ class VisionAgent:
         self.stop_stream()
 
     def handle_snapshot(self, payload: Dict[str, Any]):
+        """Captures an on-demand frame. Does NOT persist to disk unless persist=True is explicitly requested."""
         raw_id = str(payload.get("request_id") or f"snap_{int(time.time())}")
         safe_id = _SAFE_ID_RE.sub("_", raw_id)[:48] or "snapshot"
+        persist = bool(payload.get("persist", False))
 
         cap = cv2.VideoCapture(0)
         try:
@@ -122,6 +124,17 @@ class VisionAgent:
             cap.release()
 
         if ret:
+            if not persist:
+                ok_enc, buf = cv2.imencode(".jpg", frame)
+                if ok_enc:
+                    self.bus.emit("VISION_FRAME_AVAILABLE", {
+                        "source": "camera_0",
+                        "timestamp": time.time(),
+                        "in_memory": True,
+                        "byte_size": int(buf.nbytes),
+                        "request_id": payload.get("request_id"),
+                    })
+                return
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             target = (self.cache_dir / f"snapshot_{safe_id}.jpg").resolve(strict=False)
             root = self.cache_dir.resolve(strict=False)
