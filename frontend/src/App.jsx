@@ -5,9 +5,9 @@ import './styles/globals.css';
 
 function App() {
   return (
-    <div className="MayaApp">
+    <div className="max-app">
       <ErrorBoundary>
-        <PerformanceProvider> 
+        <PerformanceProvider>
           <Home />
         </PerformanceProvider>
       </ErrorBoundary>
