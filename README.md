@@ -24,9 +24,12 @@
 ### Run Backend + Frontend (Development)
 
 ```bash
+export MAX_ACCESS_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 python3 backend/main.py
 npm --prefix frontend run dev
 ```
+
+*(Install backend dependencies from the authoritative lockfile: `python3 -m pip install -r backend/requirements.lock.txt`.)*
 
 ---
 *Powered by local llama.cpp, Python, FastAPI, React, and macOS Accessibility / Vision.*

@@ -51,9 +51,13 @@ if [[ -f "${ROOT_DIR}/native/macos/MAX.icns" ]]; then
   cp "${ROOT_DIR}/native/macos/MAX.icns" "${CONTENTS}/Resources/MAX.icns"
 fi
 
-# Ensure frontend production build exists
-if [[ ! -f "${ROOT_DIR}/frontend/dist/index.html" ]]; then
+# Always rebuild fresh frontend production assets unless explicitly opted out for debugging
+if [[ "${MAX_SKIP_FRONTEND_BUILD:-0}" != "1" || ! -f "${ROOT_DIR}/frontend/dist/index.html" ]]; then
   npm --prefix "${ROOT_DIR}/frontend" run build
+fi
+if [[ ! -f "${ROOT_DIR}/frontend/dist/index.html" ]]; then
+  echo "ERROR: frontend/dist/index.html missing after build." >&2
+  exit 1
 fi
 cp -R "${ROOT_DIR}/frontend/dist/" "${CONTENTS}/Resources/frontend/"
 

@@ -32,13 +32,29 @@ def enforce_local_only(mode: Optional[LLMMode] = None) -> None:
 
 class LLMOrchestrator:
     """
-    Authoritative model routing orchestrator backed by ModelRouter.
+    Authoritative local-only model routing orchestrator backed by ModelRouter.
 
-    Policies (from Settings.llm_mode):
-    - local_only: only local providers (e.g. Ollama); never falls back to cloud.
-    - hybrid: prefers configured default provider; explicit policy-checked fallback.
-    - cloud_only: only cloud providers (e.g. Groq).
+    Immutable policy:
+    - LOCAL_ONLY: only local providers (e.g. llama.cpp / optional local Ollama).
+      Cloud providers, hybrid mode, and cloud fallbacks are unconditionally rejected.
     """
+
+    @staticmethod
+    def _assert_local_router(router: ModelRouter) -> None:
+        enforce_local_only(getattr(router, "llm_mode", None))
+        for p_info in router.list_providers():
+            if str(p_info.get("kind", "")).lower() == ProviderKind.CLOUD.value:
+                raise OfflineModeError(
+                    f"Cloud provider '{p_info.get('name')}' cannot be registered under LOCAL_ONLY policy."
+                )
+
+    @staticmethod
+    def _assert_local_provider(provider: Any) -> None:
+        info = provider.info()
+        if str(getattr(info.kind, "value", info.kind)).lower() == ProviderKind.CLOUD.value:
+            raise OfflineModeError(
+                f"Cloud provider '{info.name}' cannot be invoked under LOCAL_ONLY policy."
+            )
 
     def __init__(
         self,
@@ -52,20 +68,14 @@ class LLMOrchestrator:
     ):
         settings = load_settings(load_dotenv_file=True)
         self.llm_mode = llm_mode if llm_mode is not None else settings.llm_mode
+        enforce_local_only(self.llm_mode)
         self._injected_router = router is not None
         self.local_brain = MaxBrain()
 
         if router is not None:
-            if self.llm_mode == LLMMode.LOCAL_ONLY:
-                enforce_local_only(getattr(router, "llm_mode", None))
-                for p_info in router.list_providers():
-                    if str(p_info.get("kind", "")).lower() == ProviderKind.CLOUD.value:
-                        raise OfflineModeError(
-                            f"Cloud provider '{p_info.get('name')}' cannot be registered under LOCAL_ONLY policy."
-                        )
+            self._assert_local_router(router)
             self.router = router
         else:
-            enforce_local_only(self.llm_mode)
             default_name = default_provider or settings.default_provider
             fallback_name = fallback_provider if fallback_provider is not None else settings.fallback_provider
             self.router = ModelRouter(
@@ -95,17 +105,18 @@ class LLMOrchestrator:
         memory_store: Any = None,
         session_id: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
-        """Streams from the policy-selected provider. Raises ProviderError on failure."""
+        """Streams from the policy-selected local provider. Raises ProviderError on failure."""
         from core.memory.store import format_memory_context
 
-        if not self._injected_router:
-            enforce_local_only(self.llm_mode)
+        enforce_local_only(self.llm_mode)
+        self._assert_local_router(self.router)
         capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
         provider = self.router.select(
             capability=capability,
             preferred=preferred_provider,
-            allow_fallback=(self._injected_router and self.llm_mode != LLMMode.LOCAL_ONLY),
+            allow_fallback=False,
         )
+        self._assert_local_provider(provider)
         mem_ctx = format_memory_context(prompt, memory_store=memory_store, session_id=session_id)
         combined_context = "\n\n".join(p for p in (extra_context, mem_ctx) if p)
         req = ModelRequest(
@@ -130,17 +141,18 @@ class LLMOrchestrator:
         memory_store: Any = None,
         session_id: Optional[str] = None,
     ) -> str:
-        """Non-streaming generation through the policy-selected provider."""
+        """Non-streaming generation through the policy-selected local provider."""
         from core.memory.store import format_memory_context
 
-        if not self._injected_router:
-            enforce_local_only(self.llm_mode)
+        enforce_local_only(self.llm_mode)
+        self._assert_local_router(self.router)
         capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
         provider = self.router.select(
             capability=capability,
             preferred=preferred_provider,
-            allow_fallback=(self._injected_router and self.llm_mode != LLMMode.LOCAL_ONLY),
+            allow_fallback=False,
         )
+        self._assert_local_provider(provider)
         mem_ctx = format_memory_context(prompt, memory_store=memory_store, session_id=session_id)
         combined_context = "\n\n".join(p for p in (extra_context, mem_ctx) if p)
         req = ModelRequest(
@@ -161,14 +173,15 @@ class LLMOrchestrator:
         preferred_provider: Optional[str] = None,
         timeout_s: float = 45.0,
     ) -> str:
-        """Vision analysis routed strictly through ModelRouter policy."""
-        if not self._injected_router:
-            enforce_local_only(self.llm_mode)
+        """Vision analysis routed strictly through LOCAL_ONLY ModelRouter policy."""
+        enforce_local_only(self.llm_mode)
+        self._assert_local_router(self.router)
         provider = self.router.select(
             capability=ModelCapability.VISION,
             preferred=preferred_provider,
-            allow_fallback=(self._injected_router and self.llm_mode != LLMMode.LOCAL_ONLY),
+            allow_fallback=False,
         )
+        self._assert_local_provider(provider)
         req = ModelRequest(
             prompt=prompt,
             system_context=extra_context,
@@ -181,9 +194,8 @@ class LLMOrchestrator:
 
     async def classify(self, text: str, skills_info: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
-        Hybrid classification with normalized output schema:
-        1. Local deterministic MaxBrain first (zero network latency).
-        2. Optional cloud classification only when permitted by LLMMode.
+        Local deterministic classification with normalized output schema.
+        Cloud intent classification is permanently disabled under LOCAL_ONLY policy.
         """
         intent = await self.local_brain.classify_intent(text)
         if intent != "GENERAL_REASONING":
@@ -197,19 +209,8 @@ class LLMOrchestrator:
                 "engine": "MAX_CORE_LOCAL",
             }
 
-        if not self._injected_router:
-            enforce_local_only(self.llm_mode)
-        if self.llm_mode == LLMMode.LOCAL_ONLY:
-            raise OfflineModeError(
-                "Cloud intent classification is disabled in LOCAL_ONLY mode; use CognitionAgent for local reasoning."
-            )
-
-        provider = self.router.select(
-            capability=ModelCapability.CLASSIFICATION,
-            allow_fallback=True,
+        enforce_local_only(self.llm_mode)
+        self._assert_local_router(self.router)
+        raise OfflineModeError(
+            "Cloud intent classification is disabled in LOCAL_ONLY mode; use CognitionAgent for local reasoning."
         )
-        classify_fn = getattr(provider, "classify", None)
-        if callable(classify_fn):
-            return await classify_fn(text, skills_info)
-
-        return {"skill_name": "none", "intent": "none", "entities": {}, "parameters": {}, "confidence": 0.0}

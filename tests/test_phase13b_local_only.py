@@ -111,6 +111,8 @@ def test_phase13_launcher_and_frontend_audit_guards():
     home_src = (BACKEND_DIR.parent / "frontend" / "src" / "pages" / "Home.jsx").read_text(encoding="utf-8")
     assert "data-max-backend-port" in home_src
 
-    settings_src = (BACKEND_DIR.parent / "frontend" / "src" / "components" / "SettingsModal.jsx").read_text(encoding="utf-8")
+    settings_panel_path = BACKEND_DIR.parent / "frontend" / "src" / "components" / "obsidian" / "SettingsPanel.jsx"
+    settings_src = settings_panel_path.read_text(encoding="utf-8")
     assert "http://localhost:8000" not in settings_src
     assert "forget everything" not in settings_src
+    assert not (BACKEND_DIR.parent / "frontend" / "src" / "components" / "SettingsModal.jsx").exists()

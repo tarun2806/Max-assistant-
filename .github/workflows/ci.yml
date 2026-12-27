@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: max-ci-${{ github.ref }}
   cancel-in-progress: false
@@ -23,6 +26,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run lint
+      - run: node --test frontend/tests/*.test.mjs
       - run: npm --prefix frontend run build
       - uses: actions/upload-artifact@v4
         with:
@@ -50,6 +54,8 @@ jobs:
           CFLAGS="-I${PA_PREFIX}/include" LDFLAGS="-L${PA_PREFIX}/lib" \
             python3 -m pip install -r backend/requirements.lock.txt pytest pytest-asyncio
       - run: bash -n scripts/build_macos_app.sh && bash -n scripts/sign_and_notarize.sh
+      - name: Swift x86_64 launcher typecheck
+        run: swiftc -typecheck -target x86_64-apple-macosx14.0 native/macos/MaxLauncher.swift
       - name: Python AST validation
         run: |
           python3 -c "

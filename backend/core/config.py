@@ -140,8 +140,10 @@ class Settings:
             raise ConfigError("Wildcard '*' is not allowed in CORS origins.")
         if self.ws_ticket_ttl_s <= 0 or self.ws_ticket_ttl_s > 300:
             raise ConfigError("ws_ticket_ttl_s must be between 1 and 300 seconds.")
-        if self.llm_mode == LLMMode.CLOUD_ONLY and not self.has_groq_key():
-            raise ConfigError("GROQ_API_KEY is required when MAX_LLM_MODE is 'cloud_only'.")
+        if self.llm_mode != LLMMode.LOCAL_ONLY:
+            raise ConfigError(
+                f"MAX_LLM_MODE='{self.llm_mode.value}' is disabled. MAX enforces LOCAL_ONLY inference policy."
+            )
 
     def safe_summary(self) -> dict:
         """Non-sensitive summary safe for logs and health endpoints."""

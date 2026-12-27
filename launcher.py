@@ -5,8 +5,9 @@ import os
 
 def start_backend():
     print("Starting Max Assistant Backend...")
-    # Add PYTHONPATH so it can find the core and skills modules
-    env = os.environ.copy()
+    # Allowlist only required runtime env vars (never leak unrelated shell secrets)
+    allow_keys = ("PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL", "MAX_ACCESS_TOKEN", "MAX_MODELS_DIR", "MAX_CORS_ORIGINS", "PORT", "MAX_UI_PORT")
+    env = {k: os.environ[k] for k in allow_keys if k in os.environ}
     env["PYTHONPATH"] = "backend"
     
     # Try to use python3 if python fails, but sys.executable is preferred

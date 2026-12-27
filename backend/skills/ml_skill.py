@@ -1,12 +1,10 @@
 import logging
 import numpy as np
-import pandas as pd
-from typing import Dict, Any, List
+from typing import Dict, Any
 from core.agent_bus import AgentBus
 from core.capabilities import capability_manager
 try:
     from sklearn.linear_model import LinearRegression
-    from sklearn.ensemble import RandomForestRegressor
     HAS_SKLEARN = True
 except ImportError:
     HAS_SKLEARN = False
@@ -31,7 +29,7 @@ class MLSkill:
         )
 
     def handle_prediction(self, payload: Dict[str, Any]):
-        data = payload.get("data") # Expected list of values or dict
+        data = payload.get("data") # Expected list of numeric values
         request_id = payload.get("request_id")
         
         if not HAS_SKLEARN:
@@ -51,27 +49,23 @@ class MLSkill:
         logger.info(f"🧠 ML: Performing prediction on data of length {len(data)}")
 
         try:
-            # Simplified Predictive Analysis (e.g., Linear Trend)
-            # Assuming data is a list of [x, y] or just [y] values
-            if isinstance(data, list):
-                if all(isinstance(i, (int, float)) for i in data):
-                    # Time series prediction
-                    X = np.array(range(len(data))).reshape(-1, 1)
-                    y = np.array(data)
-                    
-                    model = LinearRegression()
-                    model.fit(X, y)
-                    
-                    next_val = float(model.predict([[len(data)]])[0])
-                    trend = "increasing" if model.coef_[0] > 0 else "decreasing"
-                    
-                    response_text = f"Based on the data, the trend is {trend}. The next predicted value is approximately {next_val:.2f}."
-                else:
-                    response_text = "I received the data, but it's not in a format I can analyze yet. I'm working on expanding my ML models."
-            
+            next_val = None
+            response_text = "I received the data, but it's not in a format I can analyze yet. Please provide a list of numbers."
+
+            if isinstance(data, list) and all(isinstance(i, (int, float)) and not isinstance(i, bool) for i in data):
+                X = np.array(range(len(data))).reshape(-1, 1)
+                y = np.array(data)
+
+                model = LinearRegression()
+                model.fit(X, y)
+
+                next_val = float(model.predict([[len(data)]])[0])
+                trend = "increasing" if model.coef_[0] > 0 else "decreasing"
+                response_text = f"Based on the data, the trend is {trend}. The next predicted value is approximately {next_val:.2f}."
+
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {
                 "text": response_text,
-                "data": {"predicted_value": next_val if 'next_val' in locals() else None},
+                "data": {"predicted_value": next_val},
                 "request_id": request_id
             })
 

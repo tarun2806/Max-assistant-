@@ -7,6 +7,9 @@ set -euo pipefail
 #   DEVELOPER_ID_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 #   NOTARY_PROFILE="max-notary-profile"  (stored via `xcrun notarytool store-credentials`)
 
+# Optional environment variables:
+#   MAX_OUT_DIR="/path/to/candidate"     (defaults to <repo>/dist-release)
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH="${MAX_TARGET_ARCH:-$(uname -m)}"
 
@@ -15,8 +18,9 @@ if [[ "${ARCH}" != "arm64" && "${ARCH}" != "x86_64" ]]; then
   exit 1
 fi
 
-APP_DIR="${ROOT_DIR}/dist-release/MAX-${ARCH}.app"
-DMG_PATH="${ROOT_DIR}/dist-release/MAX-${ARCH}.dmg"
+OUT_DIR="${MAX_OUT_DIR:-${ROOT_DIR}/dist-release}"
+APP_DIR="${OUT_DIR}/MAX-${ARCH}.app"
+DMG_PATH="${OUT_DIR}/MAX-${ARCH}.dmg"
 ENTITLEMENTS="${ROOT_DIR}/native/macos/max.entitlements"
 
 if [[ -z "${DEVELOPER_ID_IDENTITY:-}" ]]; then

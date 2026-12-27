@@ -85,33 +85,31 @@ async def test_local_only_never_falls_back_to_cloud():
 
 @pytest.mark.asyncio
 async def test_hybrid_prefers_local_and_falls_back_explicitly():
+    """MAX enforces LOCAL_ONLY unconditionally: HYBRID injected routers are rejected."""
     router = ModelRouter(llm_mode=LLMMode.HYBRID, default_provider="ollama", fallback_provider="groq")
     local_p = FakeProvider("ollama", ProviderKind.LOCAL, {ModelCapability.CHAT, ModelCapability.STREAMING}, available=True, reply="local-reply")
     cloud_p = FakeProvider("groq", ProviderKind.CLOUD, {ModelCapability.CHAT, ModelCapability.STREAMING}, available=True, reply="cloud-reply")
     router.register(local_p)
     router.register(cloud_p)
 
-    orch = LLMOrchestrator(llm_mode=LLMMode.HYBRID, router=router)
-    assert await orch.generate("hello") == "local-reply"
+    with pytest.raises(OfflineModeError, match="LOCAL_ONLY"):
+        LLMOrchestrator(llm_mode=LLMMode.HYBRID, router=router)
     assert cloud_p.calls == 0
-
-    local_p._available = False
-    assert await orch.generate("hello") == "cloud-reply"
-    assert cloud_p.calls == 1
 
 
 @pytest.mark.asyncio
 async def test_cloud_only_rejects_local_and_requires_credentials():
+    """MAX enforces LOCAL_ONLY unconditionally: CLOUD_ONLY injected routers are rejected."""
     router = ModelRouter(llm_mode=LLMMode.CLOUD_ONLY, default_provider="groq")
     local_p = FakeProvider("ollama", ProviderKind.LOCAL, {ModelCapability.CHAT}, available=True)
     cloud_p = FakeProvider("groq", ProviderKind.CLOUD, {ModelCapability.CHAT}, available=False)
     router.register(local_p)
     router.register(cloud_p)
 
-    orch = LLMOrchestrator(llm_mode=LLMMode.CLOUD_ONLY, router=router)
-    with pytest.raises(ProviderUnavailableError):
-        await orch.generate("hello")
+    with pytest.raises(OfflineModeError, match="LOCAL_ONLY"):
+        LLMOrchestrator(llm_mode=LLMMode.CLOUD_ONLY, router=router)
     assert local_p.calls == 0
+    assert cloud_p.calls == 0
 
 
 @pytest.mark.asyncio

@@ -273,19 +273,18 @@ class ConnectionManager:
         self.active_connections: List[WebSocket] = []
 
     async def connect(self, websocket: WebSocket, ticket: Optional[str] = None) -> bool:
-        """Accepts connection and validates Origin + single-use ticket (never logs ticket value)."""
+        """Validates Origin + single-use ticket BEFORE accepting connection (never logs ticket value)."""
         if not _is_allowed_origin(websocket.headers.get("origin")):
             logger.warning("WS: Denied connection attempt with disallowed Origin header.")
             await websocket.close(code=4003)
             return False
-
-        await websocket.accept()
 
         if not ws_ticket_store.consume(ticket):
             logger.warning("WS: Denied connection attempt with missing, expired, or reused ticket.")
             await websocket.close(code=4003)
             return False
 
+        await websocket.accept()
         self.active_connections.append(websocket)
         logger.info("WS: Client connected with valid single-use ticket.")
         return True

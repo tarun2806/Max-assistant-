@@ -606,7 +606,8 @@ class _TicketQueryRedactionFilter(logging.Filter):
                         for k, v in record.args.items()
                     }
         except Exception:
-            pass
+            # Fail closed: never allow an unredacted ticket to leak on unexpected record shapes.
+            return False
         return True
 
 
