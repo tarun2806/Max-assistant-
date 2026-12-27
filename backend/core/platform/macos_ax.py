@@ -105,6 +105,12 @@ class NativeAXAdapter:
                 ctypes.POINTER(ctypes.c_void_p),
             ]
             self._ax.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+            self._ax.AXUIElementSetAttributeValue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            self._ax.AXUIElementSetAttributeValue.restype = ctypes.c_int32
 
             self._cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
             self._cf.CFStringCreateWithCString.restype = ctypes.c_void_p
@@ -193,6 +199,99 @@ class NativeAXAdapter:
             return out
         finally:
             self._cf.CFRelease(val)
+
+    def set_focused_text_field_value_verified(
+        self,
+        app_name: str,
+        text: str,
+        expected_label: str = "",
+        expected_identifier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Writes `text` into the verified focused AXTextField via AXUIElementSetAttributeValue
+        and verifies identity + AXValue read-back on the SAME element handle.
+        Never logs `text` and refuses AXSecureTextField or mismatched labels.
+        """
+        if not self.is_available():
+            return {"ok": False, "verified": False, "error": self._init_error or "native_ax_unavailable"}
+        if not self.is_trusted():
+            return {"ok": False, "verified": False, "error": "accessibility_permission_denied"}
+        if not app_name or not isinstance(text, str):
+            return {"ok": False, "verified": False, "error": "invalid_input"}
+
+        clean_ident = (expected_identifier or "").strip() if isinstance(expected_identifier, str) else ""
+        if not clean_ident:
+            return {"ok": False, "verified": False, "error": "target_identity_insufficient"}
+
+        pid = self._find_pid_by_name(app_name)
+        if pid is None:
+            return {"ok": False, "verified": False, "error": "application_not_running"}
+
+        app_el = self._ax.AXUIElementCreateApplication(pid)
+        if not app_el:
+            return {"ok": False, "verified": False, "error": "ax_app_element_failed"}
+
+        def _matches_identity(el) -> bool:
+            ident = self._read_str_attr(el, "AXIdentifier")
+            if ident != clean_ident:
+                return False
+            if expected_label:
+                needle = expected_label.strip().lower()
+                candidates = (
+                    self._read_str_attr(el, "AXTitle"),
+                    self._read_str_attr(el, "AXDescription"),
+                    self._read_str_attr(el, "AXPlaceholderValue"),
+                    ident,
+                )
+                if not any(c.strip().lower() == needle for c in candidates if c):
+                    return False
+            return True
+
+        focused_el = None
+        cf_key = None
+        cf_val = None
+        try:
+            focused_el = self._copy_attr(app_el, "AXFocusedUIElement")
+            if not focused_el:
+                return {"ok": False, "verified": False, "error": "no_focused_element"}
+
+            role = self._read_str_attr(focused_el, "AXRole")
+            if role != "AXTextField":
+                return {"ok": False, "verified": False, "error": f"unsupported_role:{role or 'unknown'}"}
+
+            if not self._read_bool_attr(focused_el, "AXEnabled", default=False):
+                return {"ok": False, "verified": False, "error": "target_disabled"}
+
+            if not _matches_identity(focused_el):
+                return {"ok": False, "verified": False, "error": "target_identity_mismatch"}
+
+            cf_key = self._cf_str("AXValue")
+            cf_val = self._cf_str(text)
+            if not cf_key or not cf_val:
+                return {"ok": False, "verified": False, "error": "cf_string_alloc_failed"}
+
+            err = self._ax.AXUIElementSetAttributeValue(focused_el, cf_key, cf_val)
+            if err != _kAXErrorSuccess:
+                return {"ok": False, "verified": False, "error": f"ax_set_failed:{err}"}
+
+            if not _matches_identity(focused_el):
+                return {"ok": False, "verified": False, "error": "target_identity_mismatch"}
+
+            read_back = self._read_str_attr(focused_el, "AXValue")
+            verified = (read_back == text.strip())
+            return {
+                "ok": verified,
+                "verified": verified,
+                "error": None if verified else "verification_mismatch",
+            }
+        finally:
+            if cf_val:
+                self._cf.CFRelease(cf_val)
+            if cf_key:
+                self._cf.CFRelease(cf_key)
+            if focused_el:
+                self._cf.CFRelease(focused_el)
+            self._cf.CFRelease(app_el)
 
     @staticmethod
     def _find_pid_by_name(app_name: str) -> Optional[int]:

@@ -139,3 +139,70 @@ def test_phase9_bounded_streaming_and_timeout_kill(tmp_path):
     assert to["ok"] is False
     assert to["error"] == "command_timeout"
     assert to["exit_code"] is None
+
+
+def test_phase9_signoff_heavy_stdout_stderr_no_deadlock(tmp_path):
+    from core.control.dev_tools import ApprovedCommand, run_approved_command
+
+    root = tmp_path / "pipe_proj"
+    root.mkdir()
+
+    # Write 200 KB to BOTH stdout and stderr (> typical 64 KB OS pipe buffer)
+    script = (
+        "import sys; "
+        "sys.stdout.write('O' * 200000); sys.stdout.flush(); "
+        "sys.stderr.write('E' * 200000); sys.stderr.flush(); "
+        "print('DONE')"
+    )
+    res = run_approved_command(
+        ApprovedCommand("python3", ("-c", script), str(root), timeout_seconds=10, max_output_bytes=512),
+        allowed_roots=[root],
+    )
+    assert res["ok"] is True
+    assert res["truncated"] is True
+    assert len(res["stdout"].encode("utf-8")) <= 512
+    assert len(res["stderr"].encode("utf-8")) <= 512
+
+
+def test_phase9_signoff_timeout_kills_parent_and_child_process_group(tmp_path):
+    import os
+    import signal
+    import time
+    from core.control.dev_tools import ApprovedCommand, run_approved_command
+
+    root = tmp_path / "pg_proj"
+    root.mkdir()
+    pid_file = root / "child.pid"
+
+    script = (
+        f"import subprocess, sys, time; "
+        f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"open({str(pid_file)!r}, 'w').write(str(c.pid)); "
+        f"time.sleep(30)"
+    )
+    child_pid = None
+    try:
+        res = run_approved_command(
+            ApprovedCommand("python3", ("-c", script), str(root), timeout_seconds=1, max_output_bytes=512),
+            allowed_roots=[root],
+        )
+        assert res["ok"] is False and res["error"] == "command_timeout"
+        assert pid_file.exists(), "Child process did not start before timeout"
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        # Bounded poll confirming child PID is gone (terminated with process group)
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        assert alive is False, f"Grandchild PID {child_pid} survived process-group kill"
+    finally:
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass

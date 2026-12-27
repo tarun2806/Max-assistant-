@@ -159,7 +159,7 @@ def test_managed_chrome_browser_proxy_args():
         browser = ManagedChromeBrowser(proxy, chrome_binary="/usr/bin/true")
         args = browser.build_args("https://example.com", "/tmp/test_profile")
         assert f"--proxy-server=http://{proxy.host}:{proxy.port}" in args
-        assert "--proxy-bypass-list=" in args
+        assert "--proxy-bypass-list=<-loopback>" in args
         assert f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE {proxy.host}" in args
         assert "--disable-quic" in args
         assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args
