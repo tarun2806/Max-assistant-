@@ -680,3 +680,323 @@ def test_phase11d_live_headless_chrome_e2e(tmp_path):
         proxy.stop()
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_phase11e_runtime_wiring_and_lifecycle(tmp_path):
+    from unittest.mock import MagicMock
+    from core.control.browser_manager import (
+        ManagedChromeBrowser,
+        get_shared_browser_manager,
+        shutdown_shared_browser_manager,
+    )
+    from core.tasks.engine import AutonomousTaskEngine
+    from core.tasks.store import TaskStore
+
+    shared1 = get_shared_browser_manager()
+    shared2 = get_shared_browser_manager()
+    assert shared1 is shared2
+    # Lazy: no Chrome launched and no proxy bound on acquisition
+    assert shared1._proc is None
+    assert shared1.debug_port is None
+    assert shared1.proxy.port == 0
+
+    # AutonomousTaskEngine attaches the same shared browser instance by default
+    engine = AutonomousTaskEngine(store=TaskStore(db_path=tmp_path / "rt.db"))
+    assert engine.browser_manager is shared1
+
+    # Repeated shutdown is safely idempotent
+    shutdown_shared_browser_manager()
+    shutdown_shared_browser_manager()
+
+    # Repeated start on an already-alive instance returns the existing process (no duplicate)
+    fake_proc = MagicMock(poll=MagicMock(return_value=None))
+    mgr = ManagedChromeBrowser(proxy=MagicMock(host="127.0.0.1", port=9999), chrome_binary="/bin/true")
+    mgr._proc = fake_proc
+    mgr.debug_port = 9222
+    assert mgr.start("about:blank") is fake_proc
+    mgr.stop()
+    mgr.stop()
+
+
+def test_phase11e_live_approved_click_type_replay_and_isolation(tmp_path):
+    """
+    Real LIVE headless Chrome test proving end-to-end PermissionManager approval:
+    pause -> no mutation before approval -> cross-session denial -> approve ->
+    real DOM change -> replay rejected -> approved typing without text leakage ->
+    clean teardown with temp profile removal.
+    """
+    import http.server
+    import os
+    import threading
+    import time as _t
+    import pytest
+    from core.control.browser_manager import ManagedChromeBrowser
+    from core.control.browser_proxy import PinnedBrowserProxy
+    from core.permissions import PermissionManager
+    from core.tasks.engine import AutonomousTaskEngine
+    from core.tasks.registry import build_default_tool_registry
+    from core.tasks.store import TaskStore
+
+    chrome = ManagedChromeBrowser._find_chrome()
+    if not chrome or not os.path.isfile(chrome):
+        pytest.skip("Google Chrome binary not installed")
+
+    html_page = b"""<!doctype html>
+<html>
+<head><title>MAX 11E Live Approval</title></head>
+<body>
+  <h1 id="status_h">Waiting</h1>
+  <button id="btn_count" type="button" onclick="window.__c=(window.__c||0)+1; document.getElementById('status_h').textContent='Clicked '+window.__c;">Click Me</button>
+  <button id="btn_other" type="button" onclick="document.getElementById('status_h').textContent='Wrong Button';">Other</button>
+  <form id="f1">
+    <input id="note_box" name="note" type="text" placeholder="Note" />
+  </form>
+</body>
+</html>"""
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_page)))
+            self.end_headers()
+            self.wfile.write(html_page)
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    test_port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    test_url = f"http://127.0.0.1:{test_port}/"
+    test_origin = f"http://127.0.0.1:{test_port}"
+
+    class _TestLocalChrome(ManagedChromeBrowser):
+        def build_args(self, target_url, user_data_dir, enable_cdp=True):
+            args = super().build_args(target_url, user_data_dir, enable_cdp=enable_cdp)
+            return [f"--proxy-bypass-list=127.0.0.1:{test_port}" if a.startswith("--proxy-bypass-list=") else a for a in args]
+
+    proxy = PinnedBrowserProxy(timeout_s=5.0)
+    proxy.start()
+    mgr = _TestLocalChrome(proxy=proxy, chrome_binary=chrome)
+    profile_path = None
+    try:
+        mgr.start(test_url, authenticate_via_cdp=True)
+        profile_path = mgr._user_data_dir
+        tab_id = None
+        for _ in range(40):
+            listing = mgr.list_tabs(timeout_s=2.0)
+            if listing.get("ok") and listing["tabs"] and listing["tabs"][0]["url"].startswith(test_origin):
+                tab_id = listing["tabs"][0]["tab_id"]
+                break
+            _t.sleep(0.1)
+        assert tab_id is not None
+
+        reg = build_default_tool_registry(browser_manager=mgr)
+        perm = PermissionManager()
+        engine = AutonomousTaskEngine(
+            registry=reg,
+            store=TaskStore(db_path=tmp_path / "e11.db"),
+            perm_mgr=perm,
+            browser_manager=mgr,
+        )
+
+        # 1. Submit click task -> pauses awaiting approval
+        rec = engine.plan_request(
+            "click count button",
+            session_id="sess-alpha",
+            explicit_steps=[{
+                "step_id": "c1",
+                "tool_id": "browser.click_verified",
+                "params": {"identifier": "btn_count", "tab_id": tab_id, "origin": test_origin, "document_generation": 0},
+            }],
+        )
+        rec = engine.run_task(rec.task_id, session_id="sess-alpha")
+        assert rec.status.value == "awaiting_approval"
+        token = rec.steps[0].approval_token
+        assert token
+
+        # 2. Confirm NO click occurred before approval
+        pre = mgr.inspect_tab_safe(tab_id, timeout_s=5.0)
+        assert pre["data"]["outline"]["headings"] == ["Waiting"]
+
+        # 3. Cross-session approval attempt rejected
+        with pytest.raises(KeyError):
+            engine.approve_step(rec.task_id, token, session_id="sess-beta")
+
+        # 4. Approve in owning session -> real CDP click executes
+        rec = engine.approve_step(rec.task_id, token, session_id="sess-alpha")
+        assert rec.status.value == "completed", rec.error
+        assert rec.steps[0].result["data"]["verified"] is True
+
+        # 5. Verify real DOM state changed to "Clicked 1"
+        post = mgr.inspect_tab_safe(tab_id, timeout_s=5.0)
+        assert post["data"]["outline"]["headings"] == ["Clicked 1"]
+
+        # 6. Replay of consumed token on a new task targeting btn_other must NOT execute
+        rec2 = engine.plan_request(
+            "click other",
+            session_id="sess-alpha",
+            explicit_steps=[{
+                "step_id": "c2",
+                "tool_id": "browser.click_verified",
+                "params": {"identifier": "btn_other", "tab_id": tab_id, "origin": test_origin, "document_generation": 0},
+            }],
+        )
+        rec2 = engine.run_task(rec2.task_id, session_id="sess-alpha", confirmation_token=token)
+        assert rec2.status.value == "awaiting_approval"
+        after_replay = mgr.inspect_tab_safe(tab_id, timeout_s=5.0)
+        assert after_replay["data"]["outline"]["headings"] == ["Clicked 1"]
+
+        # 7. Approved non-sensitive typing executes cleanly without leaking text or submitting form
+        secret_note = "alpha-note-12345"
+        t_rec = engine.plan_request(
+            "type note",
+            session_id="sess-alpha",
+            explicit_steps=[{
+                "step_id": "t1",
+                "tool_id": "browser.type_verified",
+                "params": {
+                    "identifier": "note_box",
+                    "tab_id": tab_id,
+                    "origin": test_origin,
+                    "document_generation": 0,
+                    "text": secret_note,
+                    "label": "Note",
+                },
+            }],
+        )
+        t_rec = engine.run_task(t_rec.task_id, session_id="sess-alpha")
+        assert t_rec.status.value == "awaiting_approval"
+        t_tok = t_rec.steps[0].approval_token
+        t_rec = engine.approve_step(t_rec.task_id, t_tok, session_id="sess-alpha")
+        assert t_rec.status.value == "completed", t_rec.error
+        assert t_rec.steps[0].result["data"]["typed_length"] == len(secret_note)
+        assert secret_note not in str(t_rec.steps[0].result)
+        final_page = mgr.inspect_tab_safe(tab_id, timeout_s=5.0)
+        assert final_page["data"]["outline"]["headings"] == ["Clicked 1"]
+    finally:
+        mgr.stop()
+        proxy.stop()
+        httpd.shutdown()
+        httpd.server_close()
+
+    if profile_path:
+        assert not os.path.exists(profile_path)
+
+
+def test_phase11f_engine_registry_browser_manager_identity(tmp_path, monkeypatch):
+    import os
+    from unittest.mock import MagicMock
+    import pytest
+    from core.control.browser_manager import ManagedChromeBrowser, get_shared_browser_manager
+    from core.tasks.engine import AutonomousTaskEngine
+    from core.tasks.registry import build_default_tool_registry
+    from core.tasks.store import TaskStore
+
+    # 1. Production default construction shares one exact manager instance
+    shared = get_shared_browser_manager()
+    engine = AutonomousTaskEngine(store=TaskStore(db_path=tmp_path / "f11_def.db"))
+    assert engine.browser_manager is shared
+    assert engine.registry.browser_manager is shared
+
+    # 2. Injected registry inherits registry.browser_manager cleanly
+    m1 = ManagedChromeBrowser(proxy=MagicMock(host="127.0.0.1", port=9991), chrome_binary="/bin/true")
+    reg1 = build_default_tool_registry(browser_manager=m1)
+    eng_inj = AutonomousTaskEngine(registry=reg1, store=TaskStore(db_path=tmp_path / "f11_inj.db"))
+    assert eng_inj.browser_manager is m1
+    assert eng_inj.registry.browser_manager is m1
+
+    # 3. Mismatched injected registry and browser_manager fails explicitly
+    m2 = ManagedChromeBrowser(proxy=MagicMock(host="127.0.0.1", port=9992), chrome_binary="/bin/true")
+    with pytest.raises(ValueError, match="does not match"):
+        AutonomousTaskEngine(registry=reg1, browser_manager=m2, store=TaskStore(db_path=tmp_path / "f11_bad.db"))
+
+    # 4. Unexpected Chrome exit invalidates stale debug_port immediately
+    m1._proc = MagicMock(poll=MagicMock(return_value=1))
+    m1.debug_port = 9222
+    assert m1._is_alive() is False
+    assert m1.list_tabs()["error"] == "browser_not_running"
+
+    # 5. Startup failure cleans up temp profile and process
+    m_fail = ManagedChromeBrowser(proxy=MagicMock(host="127.0.0.1", port=9993), chrome_binary="/usr/bin/true")
+    monkeypatch.setattr(m_fail, "_wait_for_devtools_port", lambda timeout_s=5.0: None)
+    with pytest.raises(RuntimeError, match="DevTools"):
+        m_fail.start("https://example.com", authenticate_via_cdp=True)
+    assert m_fail._proc is None
+    assert m_fail.debug_port is None
+    assert m_fail._user_data_dir is None or not os.path.exists(m_fail._user_data_dir)
+
+
+def test_phase11f_complete_approval_substitution_matrix():
+    import time
+    from core.permissions import PermissionAction, PermissionDecision, PermissionManager, RiskLevel
+    from core.tasks.engine import _params_target_digest
+
+    perm = PermissionManager(confirmation_ttl_s=5.0)
+    base_params = {
+        "identifier": "btn_save",
+        "tab_id": "TAB_1",
+        "origin": "https://example.com",
+        "document_generation": 2,
+        "role": "button",
+    }
+
+    def _issue(tool_id="browser.click_verified", params=None, task_id="task_1", session_id="sess_1"):
+        p = base_params if params is None else params
+        act = PermissionAction(
+            tool_id=tool_id,
+            action="execute_step",
+            risk_level=RiskLevel.HIGH,
+            target=_params_target_digest(tool_id, p, task_id=task_id),
+            session_id=session_id,
+            requires_confirmation=True,
+        )
+        res = perm.check(act)
+        assert res.decision == PermissionDecision.REQUIRE_CONFIRMATION
+        return res.confirmation_token
+
+    def _try(tok, tool_id="browser.click_verified", params=None, task_id="task_1", session_id="sess_1"):
+        p = base_params if params is None else params
+        act = PermissionAction(
+            tool_id=tool_id,
+            action="execute_step",
+            risk_level=RiskLevel.HIGH,
+            target=_params_target_digest(tool_id, p, task_id=task_id),
+            session_id=session_id,
+            requires_confirmation=True,
+        )
+        return perm.check(act, confirmation_token=tok).decision
+
+    # Negative substitution matrix — every single field mutation MUST fail
+    tok = _issue()
+    assert _try(tok, params={**base_params, "tab_id": "TAB_2"}) == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, params={**base_params, "document_generation": 3}) == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, params={**base_params, "origin": "https://other.example"}) == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, params={**base_params, "identifier": "btn_delete"}) == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, params={**base_params, "role": "link"}) == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, tool_id="browser.type_verified") == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, session_id="sess_2") == PermissionDecision.REQUIRE_CONFIRMATION
+    assert _try(tok, task_id="task_2") == PermissionDecision.REQUIRE_CONFIRMATION
+
+    # Typing payload: 1-character change invalidates token
+    type_params = {**base_params, "text": "hello world"}
+    t_tok = _issue(tool_id="browser.type_verified", params=type_params)
+    assert _try(t_tok, tool_id="browser.type_verified", params={**type_params, "text": "hello worlD"}) == PermissionDecision.REQUIRE_CONFIRMATION
+    # Exact match consumes token ONCE
+    assert _try(t_tok, tool_id="browser.type_verified", params=type_params) == PermissionDecision.ALLOW
+    # Replay of consumed token MUST fail
+    assert _try(t_tok, tool_id="browser.type_verified", params=type_params) == PermissionDecision.REQUIRE_CONFIRMATION
+
+    # Expired token MUST fail
+    short_perm = PermissionManager(confirmation_ttl_s=0.05)
+    act = PermissionAction(
+        tool_id="browser.click_verified",
+        action="execute_step",
+        risk_level=RiskLevel.HIGH,
+        target=_params_target_digest("browser.click_verified", base_params, task_id="task_exp"),
+        session_id="sess_1",
+        requires_confirmation=True,
+    )
+    exp_tok = short_perm.check(act).confirmation_token
+    time.sleep(0.08)
+    assert short_perm.check(act, confirmation_token=exp_tok).decision == PermissionDecision.REQUIRE_CONFIRMATION

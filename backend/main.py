@@ -559,11 +559,19 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
 
+    def _cleanup_managed_browser():
+        try:
+            from core.control.browser_manager import shutdown_shared_browser_manager
+            shutdown_shared_browser_manager()
+        except Exception:
+            pass
+
     lifecycle.registry.register("local_model_manager", object(), cleanup=_unload_local_llm, owner="kernel")
     lifecycle.registry.register("local_vision_provider", object(), cleanup=_unload_local_vlm, owner="kernel")
     lifecycle.registry.register("screen_recorder", object(), cleanup=_cleanup_screen_recorder, owner="kernel")
     lifecycle.registry.register("vision_ocr_cache", object(), cleanup=_clear_ocr_caches, owner="kernel")
     lifecycle.registry.register("voice_temp_cleanup", object(), cleanup=_cleanup_new_voice_temps, owner="kernel")
+    lifecycle.registry.register("managed_chrome_browser", object(), cleanup=_cleanup_managed_browser, owner="kernel")
     lifecycle.start_boot(initialize_swarm)
 
     yield

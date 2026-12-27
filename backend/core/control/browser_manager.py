@@ -412,6 +412,8 @@ class ManagedChromeBrowser:
             self._cdp_ready.set()
 
     def start(self, target_url: str, authenticate_via_cdp: bool = True) -> subprocess.Popen:
+        if self._is_alive() and self._proc is not None:
+            return self._proc
         if not self.chrome_binary:
             raise RuntimeError("Google Chrome binary not found.")
         if self.proxy.port <= 0:
@@ -1148,3 +1150,34 @@ class ManagedChromeBrowser:
             if profile_dir.exists():
                 shutil.rmtree(profile_dir, ignore_errors=True)
             self._user_data_dir = None
+
+
+_shared_browser_lock = threading.Lock()
+_shared_browser_manager: Optional[ManagedChromeBrowser] = None
+
+
+def get_shared_browser_manager() -> ManagedChromeBrowser:
+    """
+    Returns the single lazy process-wide ManagedChromeBrowser instance.
+    Does NOT start Chrome or bind a proxy port until `start()` is explicitly called.
+    """
+    global _shared_browser_manager
+    with _shared_browser_lock:
+        if _shared_browser_manager is None:
+            _shared_browser_manager = ManagedChromeBrowser(proxy=PinnedBrowserProxy())
+        return _shared_browser_manager
+
+
+def shutdown_shared_browser_manager() -> None:
+    """Idempotently stops the shared managed Chrome instance and its proxy."""
+    global _shared_browser_manager
+    with _shared_browser_lock:
+        mgr = _shared_browser_manager
+    if mgr is not None:
+        try:
+            mgr.stop()
+        finally:
+            try:
+                mgr.proxy.stop()
+            except Exception:
+                pass

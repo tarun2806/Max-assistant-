@@ -22,9 +22,13 @@ from core.tasks.store import TaskStore
 logger = logging.getLogger("TASK_ENGINE")
 
 
-def _params_target_digest(tool_id: str, params: Dict[str, Any]) -> str:
-    """Canonical SHA-256 binding approval tokens to the exact tool + parameters."""
-    canonical = json.dumps({"tool_id": tool_id, "params": params}, sort_keys=True, separators=(",", ":"))
+def _params_target_digest(tool_id: str, params: Dict[str, Any], task_id: str = "") -> str:
+    """Canonical SHA-256 binding approval tokens to the exact task, tool, and parameters."""
+    canonical = json.dumps(
+        {"task_id": task_id or "", "tool_id": tool_id, "params": params},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -136,8 +140,23 @@ class AutonomousTaskEngine:
         registry: Optional[ToolRegistry] = None,
         store: Optional[TaskStore] = None,
         perm_mgr: Optional[PermissionManager] = None,
+        browser_manager=None,
     ):
-        self.registry = registry or build_default_tool_registry()
+        if registry is None:
+            if browser_manager is None:
+                try:
+                    from core.control.browser_manager import get_shared_browser_manager
+                    browser_manager = get_shared_browser_manager()
+                except Exception:
+                    browser_manager = None
+            self.browser_manager = browser_manager
+            self.registry = build_default_tool_registry(browser_manager=self.browser_manager)
+        else:
+            reg_mgr = getattr(registry, "browser_manager", None)
+            if browser_manager is not None and reg_mgr is not None and reg_mgr is not browser_manager:
+                raise ValueError("Injected registry browser_manager does not match engine browser_manager.")
+            self.registry = registry
+            self.browser_manager = reg_mgr if reg_mgr is not None else browser_manager
         self.store = store or TaskStore()
         self.permissions = perm_mgr or default_permission_manager
         self._lock = threading.Lock()
@@ -478,7 +497,7 @@ class AutonomousTaskEngine:
             assert spec is not None
 
             # Permission & parameter-bound approval gate
-            target = _params_target_digest(step.tool_id, step.params)
+            target = _params_target_digest(step.tool_id, step.params, task_id=task_id)
             use_token = token_for_next if step.status == StepStatus.AWAITING_APPROVAL else None
             perm = self.permissions.check(
                 PermissionAction(
@@ -522,6 +541,8 @@ class AutonomousTaskEngine:
             allowed_attempts = (1 + max(0, min(step.max_retries, 3))) if spec.idempotent else 1
 
             exec_params = dict(step.params)
+            if rec.session_id:
+                exec_params["_session_id"] = rec.session_id
             if use_token:
                 exec_params["_confirmation_token"] = use_token
 

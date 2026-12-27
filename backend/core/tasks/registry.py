@@ -11,9 +11,10 @@ class ToolRegistry:
     No arbitrary Python or unrestricted shell tools may be registered for LLM execution.
     """
 
-    def __init__(self):
+    def __init__(self, browser_manager=None):
         self._lock = threading.Lock()
         self._tools: Dict[str, ToolSpec] = {}
+        self.browser_manager = browser_manager
 
     def register(self, spec: ToolSpec) -> None:
         if not spec.tool_id or not callable(spec.handler):
@@ -75,7 +76,7 @@ def build_default_tool_registry(controller=None, memory_store=None, browser_mana
     from core.control import get_computer_controller
 
     ctrl = controller or get_computer_controller()
-    reg = ToolRegistry()
+    reg = ToolRegistry(browser_manager=browser_manager)
 
     reg.register(ToolSpec(
         tool_id="fs.list_dir",
