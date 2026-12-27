@@ -61,3 +61,56 @@ async def test_phase13b1_rejects_cloud_hybrid_and_runtime_mutation():
             pass
     with pytest.raises(OfflineModeError, match="LOCAL_ONLY"):
         await orch.classify("what is quantum entanglement", [])
+
+
+def test_phase13_injected_router_rejects_cloud_provider_under_local_only():
+    from core.config import LLMMode
+    from core.llm_orchestrator import LLMOrchestrator
+    from core.model_provider import (
+        ModelCapability,
+        ModelProvider,
+        ModelRouter,
+        OfflineModeError,
+        ProviderInfo,
+        ProviderKind,
+    )
+
+    class _FakeCloud(ModelProvider):
+        def info(self):
+            return ProviderInfo(
+                name="fake_cloud",
+                kind=ProviderKind.CLOUD,
+                capabilities={ModelCapability.CHAT},
+            )
+        def is_available(self):
+            return True
+        async def generate(self, req):
+            raise AssertionError("must never be called")
+        async def generate_stream(self, req):
+            raise AssertionError("must never be called")
+            yield ""
+
+    # 1. Cloud provider in injected router rejected under LOCAL_ONLY
+    r_cloud = ModelRouter(llm_mode=LLMMode.LOCAL_ONLY, default_provider="fake_cloud")
+    r_cloud.register(_FakeCloud())
+    with pytest.raises(OfflineModeError, match="Cloud provider"):
+        LLMOrchestrator(llm_mode=LLMMode.LOCAL_ONLY, router=r_cloud)
+
+    # 2. Non-LOCAL_ONLY injected router rejected under LOCAL_ONLY
+    r_hybrid = ModelRouter(llm_mode=LLMMode.HYBRID, default_provider="local")
+    with pytest.raises(OfflineModeError, match="LOCAL_ONLY"):
+        LLMOrchestrator(llm_mode=LLMMode.LOCAL_ONLY, router=r_hybrid)
+
+
+def test_phase13_launcher_and_frontend_audit_guards():
+    swift_src = (BACKEND_DIR.parent / "native" / "macos" / "MaxLauncher.swift").read_text(encoding="utf-8")
+    assert "ProcessInfo.processInfo.environment\n        cleanEnv.removeValue" not in swift_src
+    assert 'data-max-backend-port=' in swift_src
+    assert "backendEnv" in swift_src and "proxyEnv" in swift_src
+
+    home_src = (BACKEND_DIR.parent / "frontend" / "src" / "pages" / "Home.jsx").read_text(encoding="utf-8")
+    assert "data-max-backend-port" in home_src
+
+    settings_src = (BACKEND_DIR.parent / "frontend" / "src" / "components" / "SettingsModal.jsx").read_text(encoding="utf-8")
+    assert "http://localhost:8000" not in settings_src
+    assert "forget everything" not in settings_src

@@ -11,6 +11,7 @@ from core.model_provider import (
     ModelRouter,
     OfflineModeError,
     ProviderError,
+    ProviderKind,
     ProviderUnavailableError,
 )
 
@@ -55,6 +56,13 @@ class LLMOrchestrator:
         self.local_brain = MaxBrain()
 
         if router is not None:
+            if self.llm_mode == LLMMode.LOCAL_ONLY:
+                enforce_local_only(getattr(router, "llm_mode", None))
+                for p_info in router.list_providers():
+                    if str(p_info.get("kind", "")).lower() == ProviderKind.CLOUD.value:
+                        raise OfflineModeError(
+                            f"Cloud provider '{p_info.get('name')}' cannot be registered under LOCAL_ONLY policy."
+                        )
             self.router = router
         else:
             enforce_local_only(self.llm_mode)
@@ -192,7 +200,9 @@ class LLMOrchestrator:
         if not self._injected_router:
             enforce_local_only(self.llm_mode)
         if self.llm_mode == LLMMode.LOCAL_ONLY:
-            raise OfflineModeError("Cloud intent classification blocked in local_only mode.")
+            raise OfflineModeError(
+                "Cloud intent classification is disabled in LOCAL_ONLY mode; use CognitionAgent for local reasoning."
+            )
 
         provider = self.router.select(
             capability=ModelCapability.CLASSIFICATION,

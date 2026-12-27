@@ -1,24 +1,20 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, Volume2, Shield, Brain, Sliders, Trash2 } from 'lucide-react';
-import axios from 'axios';
 
-const API_BASE_URL = 'http://localhost:8000';
-
-const SettingsModal = ({ isOpen, onClose }) => {
+const SettingsModal = ({ isOpen, onClose, onPurgeMemory }) => {
     const [isPurging, setIsPurging] = useState(false);
 
     const handlePurge = async () => {
-        if (!window.confirm("NEURAL PURGE: Are you sure you want to erase all memory context?")) return;
-
+        if (typeof onPurgeMemory !== 'function') {
+            alert("Use the Memory panel to request a confirmation-protected purge.");
+            return;
+        }
         setIsPurging(true);
         try {
-            // Need a backend route for purging memory - for now we can call system action or specific route
-            await axios.post(`${API_BASE_URL}/input`, { text: "forget everything" });
-            alert("Neural context purged successfully.");
-            window.location.reload(); // Refresh to clear local state
+            await onPurgeMemory();
         } catch {
-            alert("Purge failed.");
+            alert("Purge request failed.");
         } finally {
             setIsPurging(false);
         }

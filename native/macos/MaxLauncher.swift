@@ -233,6 +233,22 @@ class MaxLocalHandler(http.server.SimpleHTTPRequestHandler):
         full = os.path.realpath(os.path.join(FRONTEND_DIR, rel))
         if rel and not os.path.exists(full) and "." not in os.path.basename(rel):
             self.path = "/index.html"
+        # Inject authoritative runtime backend port into index.html (CSP-safe data attribute, no inline JS)
+        clean_path = self.path.split("?", 1)[0]
+        if clean_path in ("/", "/index.html"):
+            index_file = os.path.join(FRONTEND_DIR, "index.html")
+            if os.path.isfile(index_file):
+                with open(index_file, "r", encoding="utf-8") as fh:
+                    html = fh.read()
+                if "<html" in html and "data-max-backend-port=" not in html:
+                    html = html.replace("<html", f'<html data-max-backend-port="{API_PORT}"', 1)
+                data = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
         return super().do_GET()
 
     def do_POST(self):
@@ -464,28 +480,39 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
             showError("STARTUP FAILED", "Secure random token generation failed. Refusing to start.")
             return
         }
-        var cleanEnv = ProcessInfo.processInfo.environment
-        cleanEnv.removeValue(forKey: "PYTHONPATH")
-        cleanEnv["PYTHONNOUSERSITE"] = "1"
-        cleanEnv["MAX_USER_DATA_DIR"] = support.path
-        cleanEnv["MAX_LOGS_DIR"] = logs.path
-        cleanEnv["MAX_HOST"] = "127.0.0.1"
-        cleanEnv["PORT"] = String(backendPort)
-        cleanEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
-        cleanEnv["MAX_UI_SESSION"] = uiSessionCookie
+        // Construct a strict allowlisted child environment (never inherit parent secrets like GROQ_API_KEY / MAX_MEMORY_KEY).
+        let parentEnv = ProcessInfo.processInfo.environment
+        var baseEnv: [String: String] = [:]
+        for key in ["HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME"] {
+            if let value = parentEnv[key] {
+                baseEnv[key] = value
+            }
+        }
+        baseEnv["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        baseEnv["PYTHONNOUSERSITE"] = "1"
+        baseEnv["MAX_USER_DATA_DIR"] = support.path
+        baseEnv["MAX_LOGS_DIR"] = logs.path
+        baseEnv["MAX_HOST"] = "127.0.0.1"
+        baseEnv["PORT"] = String(backendPort)
+
+        var backendEnv = baseEnv
+        backendEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
+
+        var proxyEnv = baseEnv
+        proxyEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
+        proxyEnv["MAX_UI_SESSION"] = uiSessionCookie
 
         let bProc = Process()
         bProc.executableURL = URL(fileURLWithPath: python)
         bProc.arguments = ["-B", bDir.appendingPathComponent("main.py").path]
         bProc.currentDirectoryURL = bDir
-        bProc.environment = cleanEnv
-        bProc.environment?.removeValue(forKey: "MAX_UI_SESSION")
+        bProc.environment = backendEnv
 
         let fProc = Process()
         fProc.executableURL = URL(fileURLWithPath: python)
         fProc.arguments = ["-B", "-c", localProxyScript, fDir.path, String(frontendPort), String(backendPort)]
         fProc.currentDirectoryURL = fDir
-        fProc.environment = cleanEnv
+        fProc.environment = proxyEnv
 
         do {
             try bProc.run()

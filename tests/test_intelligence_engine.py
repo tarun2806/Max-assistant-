@@ -61,12 +61,19 @@ class FakeProvider:
 
 @pytest.mark.asyncio
 async def test_local_only_never_falls_back_to_cloud():
-    router = ModelRouter(llm_mode=LLMMode.LOCAL_ONLY, default_provider="ollama", fallback_provider="groq")
+    router_with_cloud = ModelRouter(llm_mode=LLMMode.LOCAL_ONLY, default_provider="ollama", fallback_provider="groq")
     local_p = FakeProvider("ollama", ProviderKind.LOCAL, {ModelCapability.CHAT, ModelCapability.STREAMING}, available=False)
     cloud_p = FakeProvider("groq", ProviderKind.CLOUD, {ModelCapability.CHAT, ModelCapability.STREAMING}, available=True)
-    router.register(local_p)
-    router.register(cloud_p)
+    router_with_cloud.register(local_p)
+    router_with_cloud.register(cloud_p)
 
+    # Cloud provider cannot even enter a LOCAL_ONLY orchestrator
+    with pytest.raises(OfflineModeError, match="Cloud provider"):
+        LLMOrchestrator(llm_mode=LLMMode.LOCAL_ONLY, router=router_with_cloud)
+    assert cloud_p.calls == 0
+
+    router = ModelRouter(llm_mode=LLMMode.LOCAL_ONLY, default_provider="ollama")
+    router.register(local_p)
     orch = LLMOrchestrator(llm_mode=LLMMode.LOCAL_ONLY, router=router)
     with pytest.raises(ProviderUnavailableError):
         await orch.generate("hello")

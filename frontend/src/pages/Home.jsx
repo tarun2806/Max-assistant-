@@ -36,7 +36,11 @@ const getApiBaseUrl = () => {
 const getWsBaseUrl = () => {
     if (!import.meta.env.DEV && typeof window !== 'undefined') {
         const host = window.location.hostname === 'localhost' ? '127.0.0.1' : window.location.hostname;
-        return `ws://${host}:8000/ws`;
+        const attrPort = typeof document !== 'undefined'
+            ? document.documentElement?.getAttribute('data-max-backend-port')
+            : null;
+        const port = (attrPort && /^\d+$/.test(attrPort)) ? attrPort : '8000';
+        return `ws://${host}:${port}/ws`;
     }
     return `${getApiBaseUrl().replace('http', 'ws')}/ws`;
 };
