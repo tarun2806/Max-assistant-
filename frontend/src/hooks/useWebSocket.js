@@ -16,6 +16,8 @@ const useWebSocket = (baseWsUrl, healthUrl, ticketUrl, onMessage) => {
     const reconnectTimer = useRef(null);
     const maxReconnectDelay = 30000;
     const isUnmounting = useRef(false);
+    const isConnecting = useRef(false);
+    const attemptIdRef = useRef(0);
     const onMessageRef = useRef(onMessage);
 
     useEffect(() => {
@@ -41,67 +43,91 @@ const useWebSocket = (baseWsUrl, healthUrl, ticketUrl, onMessage) => {
     }, []);
 
     const connect = useCallback(async () => {
-        if (isUnmounting.current) return;
+        if (isUnmounting.current || isConnecting.current) return;
 
         if (ws.current && (ws.current.readyState === WebSocket.OPEN || ws.current.readyState === WebSocket.CONNECTING)) {
             return;
         }
 
-        await Promise.resolve();
-        setStatus(WS_STATUS.CONNECTING);
-
+        const attemptId = ++attemptIdRef.current;
+        isConnecting.current = true;
         try {
-            await axios.get(healthUrl, { timeout: 2000 });
-        } catch {
+            await Promise.resolve();
+            if (isUnmounting.current || attemptIdRef.current !== attemptId) return;
             setStatus(WS_STATUS.CONNECTING);
-            handleReconnect();
-            return;
-        }
 
-        let ticket = null;
-        try {
-            const res = await axios.post(ticketUrl, {}, { timeout: 3000 });
-            ticket = res.data?.ticket;
-        } catch {
-            console.warn("WS: Unable to obtain authentication ticket.");
-            setStatus(WS_STATUS.ERROR);
-            handleReconnect();
-            return;
-        }
-
-        if (!ticket || isUnmounting.current) return;
-
-        try {
-            const separator = baseWsUrl.includes('?') ? '&' : '?';
-            const socket = new WebSocket(`${baseWsUrl}${separator}ticket=${encodeURIComponent(ticket)}`);
-            ws.current = socket;
-
-            socket.onopen = () => {
-                setStatus(WS_STATUS.OPEN);
-                reconnectAttempt.current = 0;
-            };
-
-            socket.onmessage = (event) => {
-                try {
-                    const data = JSON.parse(event.data);
-                    if (onMessageRef.current) onMessageRef.current(data);
-                } catch (e) {
-                    console.error("WS: Message Parse Error", e);
+            try {
+                await axios.get(healthUrl, { timeout: 2000 });
+            } catch {
+                if (attemptIdRef.current === attemptId) {
+                    setStatus(WS_STATUS.CONNECTING);
+                    handleReconnect();
                 }
-            };
+                return;
+            }
 
-            socket.onclose = () => {
-                if (isUnmounting.current) return;
-                setStatus(WS_STATUS.CONNECTING);
-                ws.current = null;
-                handleReconnect();
-            };
+            if (isUnmounting.current || attemptIdRef.current !== attemptId) return;
 
-            socket.onerror = () => {
-                console.warn("WS: Protocol Error (will auto-reconnect)");
-            };
-        } catch {
-            handleReconnect();
+            let ticket = null;
+            try {
+                const res = await axios.post(ticketUrl, {}, { timeout: 3000 });
+                ticket = res.data?.ticket;
+            } catch {
+                if (attemptIdRef.current === attemptId) {
+                    console.warn("WS: Unable to obtain authentication ticket.");
+                    setStatus(WS_STATUS.ERROR);
+                    handleReconnect();
+                }
+                return;
+            }
+
+            if (!ticket || isUnmounting.current || attemptIdRef.current !== attemptId) return;
+
+            try {
+                const separator = baseWsUrl.includes('?') ? '&' : '?';
+                const socket = new WebSocket(`${baseWsUrl}${separator}ticket=${encodeURIComponent(ticket)}`);
+                ws.current = socket;
+
+                socket.onopen = () => {
+                    if (isUnmounting.current || ws.current !== socket) return;
+                    if (reconnectTimer.current) {
+                        clearTimeout(reconnectTimer.current);
+                        reconnectTimer.current = null;
+                    }
+                    setStatus(WS_STATUS.OPEN);
+                    reconnectAttempt.current = 0;
+                };
+
+                socket.onmessage = (event) => {
+                    if (ws.current !== socket) return;
+                    try {
+                        const data = JSON.parse(event.data);
+                        if (onMessageRef.current) onMessageRef.current(data);
+                    } catch (e) {
+                        console.error("WS: Message Parse Error", e);
+                    }
+                };
+
+                socket.onclose = () => {
+                    if (isUnmounting.current || ws.current !== socket) return;
+                    setStatus(WS_STATUS.CONNECTING);
+                    ws.current = null;
+                    handleReconnect();
+                };
+
+                socket.onerror = () => {
+                    if (ws.current !== socket) return;
+                    console.warn("WS: Protocol Error (will auto-reconnect)");
+                };
+            } catch {
+                if (attemptIdRef.current === attemptId) {
+                    handleReconnect();
+                }
+            }
+        } finally {
+            if (attemptIdRef.current === attemptId) {
+                isConnecting.current = false;
+            }
         }
     }, [baseWsUrl, healthUrl, ticketUrl, handleReconnect]);
 
@@ -117,6 +143,8 @@ const useWebSocket = (baseWsUrl, healthUrl, ticketUrl, onMessage) => {
 
         return () => {
             isUnmounting.current = true;
+            attemptIdRef.current += 1;
+            isConnecting.current = false;
             clearTimeout(initialConnect);
             if (reconnectTimer.current) {
                 clearTimeout(reconnectTimer.current);
