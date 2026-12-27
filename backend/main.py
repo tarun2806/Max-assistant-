@@ -585,11 +585,46 @@ async def lifespan(app: FastAPI):
 
 app.router.lifespan_context = lifespan
 
+class _TicketQueryRedactionFilter(logging.Filter):
+    """Strips sensitive query parameters (e.g., WS ticket=...) from access logs."""
+
+    _TICKET_RE = __import__("re").compile(r"([?&]ticket=)[^&\s\"']+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str) and "ticket=" in record.msg:
+                record.msg = self._TICKET_RE.sub(r"\1<REDACTED>", record.msg)
+            if record.args:
+                if isinstance(record.args, tuple):
+                    record.args = tuple(
+                        self._TICKET_RE.sub(r"\1<REDACTED>", a) if isinstance(a, str) and "ticket=" in a else a
+                        for a in record.args
+                    )
+                elif isinstance(record.args, dict):
+                    record.args = {
+                        k: (self._TICKET_RE.sub(r"\1<REDACTED>", v) if isinstance(v, str) and "ticket=" in v else v)
+                        for k, v in record.args.items()
+                    }
+        except Exception:
+            pass
+        return True
+
+
+def install_ws_ticket_log_redaction() -> _TicketQueryRedactionFilter:
+    flt = _TicketQueryRedactionFilter()
+    for logger_name in ("uvicorn.access", "uvicorn.error"):
+        uv_logger = logging.getLogger(logger_name)
+        if not any(isinstance(f, _TicketQueryRedactionFilter) for f in uv_logger.filters):
+            uv_logger.addFilter(flt)
+    return flt
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
+    install_ws_ticket_log_redaction()
 
     settings = load_settings()
     settings.validate(require_auth=True)

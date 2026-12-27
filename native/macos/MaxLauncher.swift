@@ -497,6 +497,7 @@ final class MAXAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegat
 
         var backendEnv = baseEnv
         backendEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
+        backendEnv["MAX_CORS_ORIGINS"] = "http://127.0.0.1:\(frontendPort),http://localhost:\(frontendPort)"
 
         var proxyEnv = baseEnv
         proxyEnv["MAX_ACCESS_TOKEN"] = ephemeralToken
