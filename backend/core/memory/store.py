@@ -20,6 +20,17 @@ logger = logging.getLogger("PERSONAL_MEMORY")
 MAX_CONTENT_CHARS = 2000
 MAX_MEMORIES = 5000
 
+UNTRUSTED_PROVENANCES = frozenset({
+    "webpage",
+    "browser",
+    "ocr",
+    "camera",
+    "document",
+    "tool_output",
+    "external",
+    "untrusted",
+})
+
 # Reject likely secrets, credentials, API keys, and tokens from being stored in memory
 _SECRET_PATTERNS = (
     # Well-known token prefixes
@@ -275,6 +286,10 @@ class PersonalMemoryStore:
 
         safe_cat = (category or "note").strip().lower()[:32]
         safe_prov = (provenance or "user_explicit").strip()[:64]
+        if safe_prov.lower() in UNTRUSTED_PROVENANCES:
+            raise MemoryValidationError(
+                f"Refusing to persist memory from untrusted provenance '{safe_prov}'."
+            )
         safe_sid = (session_id or "").strip()[:64]
         safe_tags = [str(t).strip()[:32] for t in (tags or []) if str(t).strip()][:10]
         c_hash = _content_hash(cleaned)
@@ -474,6 +489,28 @@ class PersonalMemoryStore:
             created_at=current.created_at,
             updated_at=now,
         )
+
+    def retrieve_relevant(
+        self,
+        query: str,
+        *,
+        session_id: str,
+        categories: Optional[set[str]] = None,
+        limit: int = 5,
+    ) -> List[MemoryEntry]:
+        """Bounded, trusted-only, session-scoped retrieval helper (Phase 8)."""
+        sid = (session_id or "").strip()
+        if not sid or not query or not self.is_enabled():
+            return []
+        bounded = max(1, min(int(limit), 10))
+        allowed_cats = {c.strip().lower() for c in categories} if categories else None
+        candidates = self.search(query, session_id=sid, limit=bounded)
+        return [
+            entry
+            for entry in candidates
+            if entry.provenance.lower() not in UNTRUSTED_PROVENANCES
+            and (allowed_cats is None or entry.category.lower() in allowed_cats)
+        ]
 
     def delete(self, memory_id: str, session_id: Optional[str] = None) -> bool:
         with self._lock, self._connect() as conn:

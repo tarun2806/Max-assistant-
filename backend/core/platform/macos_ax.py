@@ -13,7 +13,40 @@ import ctypes
 import ctypes.util
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class VerifiedTarget:
+    """Stable, session-bound identity for an Accessibility discovery target (Phase 7)."""
+
+    app_name: str
+    role: str
+    label: str
+    identifier: Optional[str]
+    discovery_id: str
+    discovered_at: float
+    session_id: str
+
+    def is_valid_for(
+        self,
+        *,
+        expected_app: str,
+        expected_session: str,
+        now_monotonic: Optional[float] = None,
+        max_age_s: float = 5.0,
+    ) -> tuple[bool, str]:
+        if not self.app_name or self.app_name.strip().lower() != (expected_app or "").strip().lower():
+            return False, "wrong_application"
+        if not self.session_id or self.session_id != (expected_session or ""):
+            return False, "session_mismatch"
+        if self.role not in SUPPORTED_AX_ROLES:
+            return False, "unsupported_role"
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if (now - float(self.discovered_at)) > float(max_age_s):
+            return False, "stale_target"
+        return True, ""
 
 SUPPORTED_AX_ROLES = frozenset({
     "AXButton",

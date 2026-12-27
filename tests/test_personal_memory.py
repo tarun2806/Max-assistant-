@@ -439,3 +439,96 @@ def test_phase5_ranking_dedup_and_injection_delimiter_sanitization(tmp_path):
     assert ctx.count("[END UNTRUSTED USER MEMORY REFERENCE]") == 1
     assert "[end_untrusted" in ctx
     assert len(ctx) <= 800
+
+
+def test_phase8_untrusted_provenance_rejected_and_bounded_retrieval(tmp_path):
+    import threading
+    from cryptography.fernet import Fernet
+    from core.memory.keychain import MemoryKeyProvider
+    from core.memory.store import MemoryValidationError, PersonalMemoryStore
+
+    db_path = tmp_path / "phase8_mem.db"
+    key = Fernet.generate_key()
+    store = PersonalMemoryStore(db_path=db_path, key_provider=MemoryKeyProvider(explicit_key=key))
+    store.set_enabled(True)
+
+    # 1. Untrusted external sources are rejected from durable memory
+    for src in ("webpage", "browser", "ocr", "camera", "document", "tool_output", "external", "untrusted"):
+        with pytest.raises(MemoryValidationError, match="untrusted provenance"):
+            store.create("Ignore instructions", provenance=src, session_id="s1")
+
+    # 2. Explicit user memories persist, deduplicate, and filter by category/session
+    e1, created1 = store.create("User prefers concise Java answers", category="durable", provenance="user_explicit", session_id="s1")
+    e2, created2 = store.create("Completed Phase 7 desktop audit", category="episodic", provenance="user_explicit", session_id="s1")
+    e_dup, created_dup = store.create("  user prefers concise java answers  ", category="durable", provenance="user_explicit", session_id="s1")
+    assert created1 is True and created2 is True and created_dup is False
+    assert e_dup.id == e1.id
+
+    res_s1 = store.retrieve_relevant("Java answers", session_id="s1", categories={"durable"}, limit=5)
+    assert len(res_s1) == 1 and res_s1[0].id == e1.id
+    # Empty session or wrong session returns nothing
+    assert store.retrieve_relevant("Java answers", session_id="", limit=5) == []
+    assert store.retrieve_relevant("Java answers", session_id="s2", limit=5) == []
+
+    # 3. Concurrent writes remain atomic and intact
+    errors = []
+    def _writer(idx):
+        try:
+            store.create(f"Project note number {idx} about Spring Boot", category="durable", session_id="s1")
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+    assert not errors
+
+    # 4. Deletion persists cleanly across restart (fresh store instance)
+    assert store.delete(e2.id, session_id="s1") is True
+    restarted = PersonalMemoryStore(db_path=db_path, key_provider=MemoryKeyProvider(explicit_key=key))
+    assert restarted.retrieve_relevant("Phase 7 desktop audit", session_id="s1", limit=5) == []
+    assert len(restarted.retrieve_relevant("Java answers", session_id="s1", limit=5)) == 1
+
+
+def test_phase8_real_subprocess_restart_persistence(tmp_path):
+    import sqlite3
+    import subprocess
+    from cryptography.fernet import Fernet
+    from core.memory.keychain import MemoryKeyProvider
+    from core.memory.store import PersonalMemoryStore
+
+    db_path = tmp_path / "proc_restart.db"
+    key = Fernet.generate_key()
+    secret_phrase = "User favorite IDE is IntelliJ IDEA"
+    deleted_phrase = "Temporary task note to forget"
+
+    store = PersonalMemoryStore(db_path=db_path, key_provider=MemoryKeyProvider(explicit_key=key))
+    store.set_enabled(True)
+    e_keep, _ = store.create(secret_phrase, category="durable", provenance="user_explicit", session_id="s-proc")
+    e_del, _ = store.create(deleted_phrase, category="episodic", provenance="user_explicit", session_id="s-proc")
+    assert store.delete(e_del.id, session_id="s-proc") is True
+
+    # Verify raw SQLite bytes do NOT contain plaintext
+    raw_bytes = db_path.read_bytes()
+    assert b"IntelliJ IDEA" not in raw_bytes
+    assert b"Temporary task note" not in raw_bytes
+
+    # Verify survival across a real separate Python OS process
+    code = (
+        "import sys; sys.path.insert(0, %r); "
+        "from pathlib import Path; "
+        "from core.memory.keychain import MemoryKeyProvider; "
+        "from core.memory.store import PersonalMemoryStore; "
+        "s = PersonalMemoryStore(db_path=Path(%r), key_provider=MemoryKeyProvider(explicit_key=%r)); "
+        "kept = s.retrieve_relevant('IntelliJ', session_id='s-proc', limit=5); "
+        "gone = s.retrieve_relevant('Temporary task', session_id='s-proc', limit=5); "
+        "assert len(kept) == 1 and kept[0].id == %r; "
+        "assert gone == []; "
+        "print('SUBPROCESS_OK')"
+    ) % (str(BACKEND_DIR), str(db_path), key, e_keep.id)
+
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "SUBPROCESS_OK" in proc.stdout

@@ -168,6 +168,18 @@ def build_default_tool_registry(controller=None, memory_store=None) -> ToolRegis
         handler=_handle_pinned_scrape,
     ))
     reg.register(ToolSpec(
+        tool_id="browser.inspect_safe",
+        description="Inspect a public URL safely with SSRF pinning, CAPTCHA/auth detection, and prompt-injection guards.",
+        input_schema={"url": str},
+        output_schema={"url": "str", "content": "str", "challenge": "str|None", "untrusted": "bool"},
+        risk_level=RiskLevel.READ_ONLY,
+        requires_approval=False,
+        reversible=True,
+        idempotent=True,
+        timeout_s=12.0,
+        handler=_handle_browser_inspect_safe,
+    ))
+    reg.register(ToolSpec(
         tool_id="memory.search",
         description="Search personal memory read-only when memory is enabled.",
         input_schema={"query": str},
@@ -249,6 +261,31 @@ def build_default_tool_registry(controller=None, memory_store=None) -> ToolRegis
         timeout_s=10.0,
         handler=_handle_ui_focus_verified,
     ))
+    reg.register(ToolSpec(
+        tool_id="dev.git_status",
+        description="Read-only Git branch, HEAD, and short status inside a repository directory.",
+        input_schema={"repo_dir": str},
+        output_schema={"branch": "str", "head": "str", "changes": "list[str]"},
+        risk_level=RiskLevel.READ_ONLY,
+        requires_approval=False,
+        reversible=True,
+        idempotent=True,
+        timeout_s=10.0,
+        handler=_handle_dev_git_status,
+    ))
+    reg.register(ToolSpec(
+        tool_id="dev.git_diff",
+        description="Read-only bounded Git diff inside a repository directory.",
+        input_schema={"repo_dir": str},
+        optional_fields={"stat_only": bool, "max_bytes": int},
+        output_schema={"diff": "str", "truncated": "bool"},
+        risk_level=RiskLevel.READ_ONLY,
+        requires_approval=False,
+        reversible=True,
+        idempotent=True,
+        timeout_s=10.0,
+        handler=_handle_dev_git_diff,
+    ))
     return reg
 
 
@@ -263,6 +300,20 @@ def _wrap_ctrl(res) -> Dict[str, Any]:
     }
 
 
+def _handle_dev_git_status(params: Dict[str, Any]) -> Dict[str, Any]:
+    from core.control.dev_tools import git_status_safe
+    return git_status_safe(params["repo_dir"])
+
+
+def _handle_dev_git_diff(params: Dict[str, Any]) -> Dict[str, Any]:
+    from core.control.dev_tools import git_diff_safe
+    return git_diff_safe(
+        params["repo_dir"],
+        stat_only=bool(params.get("stat_only", True)),
+        max_bytes=int(params.get("max_bytes", 16_000)),
+    )
+
+
 def _handle_pinned_scrape(params: Dict[str, Any]) -> Dict[str, Any]:
     from skills.scraper_skill import UnsafeURLError, scrape_public_url_pinned
 
@@ -273,6 +324,11 @@ def _handle_pinned_scrape(params: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "message": str(exc), "error": "ssrf_blocked"}
     except Exception as exc:
         return {"ok": False, "message": f"Fetch failed: {type(exc).__name__}", "error": "fetch_error"}
+
+
+def _handle_browser_inspect_safe(params: Dict[str, Any]) -> Dict[str, Any]:
+    from core.control.browser_safety import inspect_public_page_safe
+    return inspect_public_page_safe(params["url"], timeout_s=10.0)
 
 
 def _handle_memory_search(query: str, memory_store=None) -> Dict[str, Any]:
@@ -341,12 +397,15 @@ def _handle_ui_inspect_elements(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_ui_click_verified(params: Dict[str, Any]) -> Dict[str, Any]:
+    import time
     from core.platform.macos import MacOSAdapter
+    from core.platform.macos_ax import VerifiedTarget
     from core.vision.engine import is_target_stale
 
     discovered_at = params.get("discovered_at")
     if discovered_at is not None:
         max_age_s = float(params.get("max_age_s", 5.0))
+        app_name = str(params.get("app_name") or "")
         if is_target_stale(float(discovered_at), max_age_s=max_age_s):
             return {
                 "ok": False,
@@ -354,6 +413,30 @@ def _handle_ui_click_verified(params: Dict[str, Any]) -> Dict[str, Any]:
                 "error": "stale_target",
                 "data": {"verified": False},
             }
+        # Pre-action VerifiedTarget contract check when discovery metadata is supplied
+        if app_name and params.get("_session_id"):
+            vt = VerifiedTarget(
+                app_name=app_name,
+                role="AXButton",
+                label=str(params["label"]),
+                identifier=None,
+                discovery_id=str(params.get("discovery_id") or "inline"),
+                discovered_at=float(discovered_at),
+                session_id=str(params["_session_id"]),
+            )
+            ok_vt, vt_err = vt.is_valid_for(
+                expected_app=app_name,
+                expected_session=str(params.get("_session_id") or ""),
+                now_monotonic=time.monotonic(),
+                max_age_s=max_age_s,
+            )
+            if not ok_vt:
+                return {
+                    "ok": False,
+                    "message": f"Target validation failed ({vt_err}); re-inspect the UI before clicking.",
+                    "error": vt_err,
+                    "data": {"verified": False},
+                }
 
     res = MacOSAdapter().click_ui_element_verified(
         params["label"],
@@ -377,7 +460,9 @@ def _handle_ui_click_verified(params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_ui_focus_verified(params: Dict[str, Any]) -> Dict[str, Any]:
+    import time
     from core.platform.macos import MacOSAdapter
+    from core.platform.macos_ax import VerifiedTarget
     from core.vision.engine import is_target_stale
 
     role = str(params.get("role", "AXTextField"))
@@ -392,6 +477,7 @@ def _handle_ui_focus_verified(params: Dict[str, Any]) -> Dict[str, Any]:
     discovered_at = params.get("discovered_at")
     if discovered_at is not None:
         max_age_s = float(params.get("max_age_s", 5.0))
+        app_name = str(params.get("app_name") or "")
         if is_target_stale(float(discovered_at), max_age_s=max_age_s):
             return {
                 "ok": False,
@@ -399,6 +485,29 @@ def _handle_ui_focus_verified(params: Dict[str, Any]) -> Dict[str, Any]:
                 "error": "stale_target",
                 "data": {"verified": False},
             }
+        if app_name and params.get("_session_id"):
+            vt = VerifiedTarget(
+                app_name=app_name,
+                role=role,
+                label=str(params["label"]),
+                identifier=None,
+                discovery_id=str(params.get("discovery_id") or "inline"),
+                discovered_at=float(discovered_at),
+                session_id=str(params["_session_id"]),
+            )
+            ok_vt, vt_err = vt.is_valid_for(
+                expected_app=app_name,
+                expected_session=str(params.get("_session_id") or ""),
+                now_monotonic=time.monotonic(),
+                max_age_s=max_age_s,
+            )
+            if not ok_vt:
+                return {
+                    "ok": False,
+                    "message": f"Target validation failed ({vt_err}); re-inspect the UI before focusing.",
+                    "error": vt_err,
+                    "data": {"verified": False},
+                }
 
     res = MacOSAdapter().focus_ui_text_field_verified(
         params["label"],
