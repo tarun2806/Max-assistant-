@@ -25,6 +25,7 @@ dist/
 dist-ssr/
 dist-release/
 dist-release-candidate/
+dist-release-candidate-*/
 *.local
 
 # Local AI models (too large for Git)
