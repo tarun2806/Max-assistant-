@@ -38,6 +38,28 @@ server_loop = None
 
 _shared_llm_lock = threading.Lock()
 _shared_llm_orchestrator = None
+_vlm_inference_sem: Optional[asyncio.Semaphore] = None
+
+
+def _get_vlm_semaphore() -> asyncio.Semaphore:
+    """Single-flight semaphore ensuring only one VLM call runs at a time per event loop."""
+    global _vlm_inference_sem
+    if _vlm_inference_sem is None:
+        _vlm_inference_sem = asyncio.Semaphore(1)
+    return _vlm_inference_sem
+
+
+def _is_ocr_only_question(question: str) -> bool:
+    """True when the user explicitly asks only to read visible text/signs/QR."""
+    import re
+    q = (question or "").strip()
+    if not q:
+        return False
+    return bool(re.match(
+        r"^\s*(?:read|transcribe|what\s+does\s+(?:that|this|the)\s+(?:sign|text|label|screen|page|note)\s+say|what\s+text\s+is\s+(?:visible|written|shown))\b",
+        q,
+        re.IGNORECASE,
+    ))
 
 
 def _get_shared_llm_orchestrator():
@@ -537,7 +559,7 @@ async def vision_camera_status():
 @app.delete("/vision/camera/session", dependencies=[Depends(verify_token)])
 async def vision_camera_clear_session(request: Request, session_id: str = Query(default="")):
     """Immediately purges in-memory visual context for the caller-owned camera session."""
-    from core.vision.engine import visual_session_memory
+    from core.vision.engine import temporal_frame_buffer, visual_session_memory
 
     sid = (session_id or "").strip()
     if not sid:
@@ -545,6 +567,7 @@ async def vision_camera_clear_session(request: Request, session_id: str = Query(
     owner = _caller_owner_id(request)
     try:
         cleared = visual_session_memory.clear(sid, owner_id=owner)
+        temporal_frame_buffer.clear(sid, owner_id=owner)
     except PermissionError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -570,7 +593,12 @@ async def vision_camera_analyze(
     Uses the local Qwen2.5 1.5B model only when a specific follow-up question/doubt
     is asked about what is visible.
     """
-    from core.vision.engine import analyze_camera_frame, local_vision_provider, visual_session_memory
+    from core.vision.engine import (
+        analyze_camera_frame,
+        local_vision_provider,
+        temporal_frame_buffer,
+        visual_session_memory,
+    )
     import re as _re
 
     raw = await image.read(MAX_IMAGE_UPLOAD_BYTES + 1)
@@ -592,12 +620,32 @@ async def vision_camera_analyze(
     owner = _caller_owner_id(request)
     prior_obs = visual_session_memory.get_recent(sid, owner_id=owner) if sid else []
     q = (question or "").strip()
+
+    # Temporal comparison against previous frame in the same authorized session
+    temporal_info: Optional[Dict[str, Any]] = None
+    if sid:
+        try:
+            temporal_info = temporal_frame_buffer.compare_and_update(sid, owner, raw)
+        except PermissionError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to access this camera session.",
+            )
+        except Exception:
+            temporal_info = None
+
+    is_ocr_only = _is_ocr_only_question(q) and bool(analysis.get("ocr_text"))
     vlm_status = local_vision_provider.status()
     answer = analysis["summary"]
     used_engine = "apple_vision_local"
+    vlm_used = False
 
+    if is_ocr_only:
+        # OCR-only request: skip loading heavyweight VLM
+        answer = f"Visible text: {analysis['ocr_text']}"
+        used_engine = "apple_vision_ocr"
     # Prefer REAL pixel-level local VLM (SmolVLM2 / Moondream2 / Qwen2.5-VL) when installed!
-    if vlm_status["available"]:
+    elif vlm_status["available"]:
         is_follow = (mode or "ask").strip().lower() == "follow"
         default_prompt = (
             "Briefly state what is visible or what changed in 1 short sentence."
@@ -609,15 +657,23 @@ async def vision_camera_analyze(
             vlm_prompt += f" (Detected on-screen/printed text: {analysis['ocr_text'][:220]})"
         if prior_obs:
             vlm_prompt += f" (Previous moment: {prior_obs[-1]['summary'][:150]})"
+        if temporal_info and temporal_info.get("has_previous"):
+            state_lbl = "visible changes detected" if temporal_info.get("changed") else "minimal visual change"
+            vlm_prompt += f" (Frame diff: {state_lbl}, {int(round(temporal_info['change_fraction'] * 100))}% pixels changed)"
         vlm_max_tok = 64 if is_follow else 160
-        vlm_res = await loop.run_in_executor(
-            None,
-            lambda: local_vision_provider.analyze_image(raw, vlm_prompt, max_tokens=vlm_max_tok),
-        )
+        async with _get_vlm_semaphore():
+            vlm_res = await loop.run_in_executor(
+                None,
+                lambda: local_vision_provider.analyze_image(raw, vlm_prompt, max_tokens=vlm_max_tok),
+            )
         if vlm_res.get("ok") and vlm_res.get("answer"):
             answer = vlm_res["answer"]
             used_engine = f"local_vlm:{vlm_res.get('model')}"
+            vlm_used = True
             analysis = {**analysis, "summary": answer, "engine": used_engine}
+        else:
+            vlm_err = vlm_res.get("error") or "Local vision model returned no answer."
+            answer = f"{analysis['summary']} (Note: local VLM could not complete pixel-level reasoning: {vlm_err})"
     else:
         is_generic = (not q) or bool(_re.match(
             r"^\s*(?:what (?:can|do) (?:you|u) see(?: in(?: the)? camera)?|can (?:you|u) access(?: the)? camera\??|check(?: the)? camera|look at this|describe(?: this| what you see)?|inspect(?: camera)?)\s*[?.!]*\s*$",
@@ -684,7 +740,9 @@ async def vision_camera_analyze(
         "answer": answer,
         "analysis": analysis,
         "engine": used_engine,
+        "vlm_used": vlm_used,
         "vlm_available": vlm_status["available"],
+        "temporal_change": temporal_info,
         "request_id": rid,
     }
 

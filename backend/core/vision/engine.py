@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import base64
 import hashlib
 import logging
@@ -136,6 +137,23 @@ class VisualSessionMemory:
                 self._owners.pop(sid, None)
             return list(items)
 
+    def get_latest_fresh(
+        self,
+        session_id: str,
+        owner_id: Optional[str] = None,
+        max_age_s: float = 60.0,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Returns the newest observation only if within max_age_s; else None (stale)."""
+        recent = self.get_recent(session_id, owner_id=owner_id)
+        if not recent:
+            return None
+        latest = recent[-1]
+        ts = time.time() if now is None else float(now)
+        if (ts - float(latest.get("timestamp") or 0.0)) > float(max_age_s):
+            return None
+        return latest
+
     def clear(self, session_id: str, owner_id: Optional[str] = None) -> int:
         sid = (session_id or "").strip()
         if not sid:
@@ -179,6 +197,137 @@ class VisualSessionMemory:
 visual_session_memory = VisualSessionMemory(ownership=camera_ownership)
 
 
+class TemporalFrameBuffer:
+    """
+    Bounded in-memory temporal comparison store (Phase 6).
+    - Retains at most 2 downscaled grayscale thumbnails (160x90) during comparison,
+      discarding the older thumbnail immediately after diffing (max 1 retained per session).
+    - Strictly isolated by (session_id, owner_id); zero disk persistence.
+    """
+
+    THUMB_W = 160
+    THUMB_H = 90
+
+    def __init__(
+        self,
+        ttl_s: float = 120.0,
+        change_threshold: float = 18.0,
+        min_changed_fraction: float = 0.03,
+        max_sessions: int = 32,
+    ):
+        self.ttl_s = max(5.0, float(ttl_s))
+        self.change_threshold = float(change_threshold)
+        self.min_changed_fraction = float(min_changed_fraction)
+        self.max_sessions = max(1, int(max_sessions))
+        self._lock = threading.Lock()
+        self._frames: OrderedDict[str, tuple[str, float, Any]] = OrderedDict()  # sid -> (owner_id, ts, thumb)
+
+    def _evict_locked(self, now: float) -> None:
+        expired = [k for k, (_o, ts, _t) in self._frames.items() if (now - ts) > self.ttl_s]
+        for k in expired:
+            self._frames.pop(k, None)
+        while len(self._frames) > self.max_sessions:
+            self._frames.popitem(last=False)
+
+    def session_count(self, now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._evict_locked(ts)
+            return len(self._frames)
+
+    @classmethod
+    def _to_thumbnail(cls, image_bytes: bytes):
+        import cv2
+        import numpy as _np
+        arr = _np.frombuffer(image_bytes, dtype=_np.uint8)
+        decoded = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if decoded is None:
+            raise VisualValidationError("Could not decode frame for temporal comparison.")
+        thumb = cv2.resize(decoded, (cls.THUMB_W, cls.THUMB_H), interpolation=cv2.INTER_AREA)
+        return thumb
+
+    def compare_and_update(
+        self,
+        session_id: str,
+        owner_id: str,
+        image_bytes: bytes,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        sid = (session_id or "").strip()
+        owner = (owner_id or "").strip()
+        if not sid:
+            return {"has_previous": False, "changed": False, "reason": "no_session"}
+
+        ts = time.time() if now is None else float(now)
+        new_thumb = self._to_thumbnail(image_bytes)
+
+        with self._lock:
+            prev = self._frames.get(sid)
+            if prev is not None:
+                prev_owner, prev_ts, prev_thumb = prev
+                if prev_owner and owner and prev_owner != owner:
+                    raise PermissionError("Temporal camera session is owned by another caller.")
+                if (ts - prev_ts) > self.ttl_s:
+                    # Stale previous frame: discard and do not claim motion/change
+                    self._frames[sid] = (owner, ts, new_thumb)
+                    self._frames.move_to_end(sid)
+                    self._evict_locked(ts)
+                    return {
+                        "has_previous": False,
+                        "changed": False,
+                        "stale_previous": True,
+                        "current_timestamp": ts,
+                    }
+                import numpy as _np
+                diff = _np.abs(new_thumb.astype(_np.int16) - prev_thumb.astype(_np.int16))
+                changed_fraction = float(_np.mean(diff >= self.change_threshold))
+                mad_score = float(_np.mean(diff))
+                changed = changed_fraction >= self.min_changed_fraction
+                # Discard older frame immediately after comparison
+                self._frames[sid] = (owner, ts, new_thumb)
+                self._frames.move_to_end(sid)
+                return {
+                    "has_previous": True,
+                    "changed": changed,
+                    "change_fraction": round(changed_fraction, 4),
+                    "mad_score": round(mad_score, 2),
+                    "previous_timestamp": prev_ts,
+                    "current_timestamp": ts,
+                    "elapsed_s": round(max(0.0, ts - prev_ts), 2),
+                }
+
+            self._frames[sid] = (owner, ts, new_thumb)
+            self._frames.move_to_end(sid)
+            self._evict_locked(ts)
+            return {
+                "has_previous": False,
+                "changed": False,
+                "current_timestamp": ts,
+            }
+
+    def clear(self, session_id: str, owner_id: Optional[str] = None) -> bool:
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        with self._lock:
+            prev = self._frames.get(sid)
+            if prev is None:
+                return False
+            if owner_id is not None and prev[0] and prev[0] != (owner_id or "").strip():
+                raise PermissionError("Temporal camera session is owned by another caller.")
+            self._frames.pop(sid, None)
+            return True
+
+    def clear_all(self) -> int:
+        with self._lock:
+            n = len(self._frames)
+            self._frames.clear()
+            return n
+
+
+temporal_frame_buffer = TemporalFrameBuffer()
+
+
 class LocalVisionProvider:
     """
     On-demand local VLM provider abstraction (SmolVLM2 / Moondream2 / Qwen2.5-VL via llama-cpp-python).
@@ -197,6 +346,12 @@ class LocalVisionProvider:
         self._handler = None
         self._loaded_name: Optional[str] = None
         self._last_used_ts: float = 0.0
+        self._in_flight: bool = False
+        self._state_lock = threading.Lock()
+
+    def is_in_flight(self) -> bool:
+        with self._state_lock:
+            return self._in_flight
 
     def _get_manager(self):
         if self._manager is not None:
@@ -258,6 +413,7 @@ class LocalVisionProvider:
 
     def unload(self) -> bool:
         """Releases loaded VLM weights and projector immediately."""
+        import gc
         with self._lock:
             had = self._llm is not None or self._handler is not None
             if self._llm is not None:
@@ -271,6 +427,8 @@ class LocalVisionProvider:
             self._handler = None
             self._loaded_name = None
             self._last_used_ts = 0.0
+        if had:
+            gc.collect()
         return had
 
     def unload_if_idle(self, now: Optional[float] = None) -> bool:
@@ -315,6 +473,8 @@ class LocalVisionProvider:
         capped_tokens = min(int(max_tokens), int(policy.get("max_tokens") or 160))
 
         with self._lock:
+            with self._state_lock:
+                self._in_flight = True
             try:
                 if self._llm is None or self._loaded_name != spec["name"]:
                     # Single heavyweight model policy: unload text LLM before loading VLM.
@@ -341,6 +501,7 @@ class LocalVisionProvider:
                         chat_handler=handler,
                         n_ctx=2048,
                         n_threads=n_threads,
+                        n_gpu_layers=0,
                         verbose=False,
                     )
                     self._handler = handler
@@ -348,6 +509,7 @@ class LocalVisionProvider:
                     logger.info("Loaded local VLM '%s' (handler=%s, n_threads=%d).", spec["name"], spec["handler"], n_threads)
                 self._last_used_ts = time.time()
 
+                t_infer = time.monotonic()
                 data_uri = "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode("ascii")
                 out = self._llm.create_chat_completion(
                     messages=[
@@ -381,13 +543,19 @@ class LocalVisionProvider:
                     "answer": text,
                     "model": spec["name"],
                     "handler": spec["handler"],
+                    "processing_ms": round((time.monotonic() - t_infer) * 1000.0, 1),
                 }
             except Exception as exc:
                 logger.error("Local VLM inference failed: %s", type(exc).__name__)
                 self._llm = None
                 self._handler = None
                 self._loaded_name = None
+                import gc
+                gc.collect()
                 return {"ok": False, "error": f"Local VLM error: {type(exc).__name__}"}
+            finally:
+                with self._state_lock:
+                    self._in_flight = False
 
 
 local_vision_provider = LocalVisionProvider()

@@ -21,7 +21,7 @@ class NeuralBrain:
         self.reflexes = {
             r"\b(?:hi|hello|hey)\b": ["Greetings, Sir.", "Hello, Sir.", "At your service."],
             r"\b(?:bye|goodbye)\b": ["Goodbye, Sir. Systems going to standby.", "Farewell, Sir."],
-            r"\b(?:what time is it|the time|current time)\b": [lambda: f"The time is {datetime.now().strftime('%I:%M %p')}, Sir."],
+            r"\b(?:what time is it|the time|current time)\b(?!\s+(?:in|at|for)\s+)": [lambda: f"The time is {datetime.now().strftime('%I:%M %p')}, Sir."],
             r"\b(?:what date is it|the date|today'?s date)\b": [lambda: f"Today's date is {datetime.now().strftime('%A, %B %d, %Y')}, Sir."],
             r"\b(?:status report|system status)\b": ["All cognitive layers are nominal. Neural loop is stable, Sir."],
             r"\b(?:thank you|thanks)\b": ["You're very welcome, Sir.", "At your service, always."],

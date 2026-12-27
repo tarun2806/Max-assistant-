@@ -544,9 +544,10 @@ async def lifespan(app: FastAPI):
 
     def _unload_local_vlm():
         try:
-            from core.vision.engine import camera_ownership, local_vision_provider, visual_session_memory
+            from core.vision.engine import camera_ownership, local_vision_provider, temporal_frame_buffer, visual_session_memory
             local_vision_provider.unload()
             visual_session_memory.clear_all()
+            temporal_frame_buffer.clear_all()
             camera_ownership.force_release()
         except Exception:
             pass

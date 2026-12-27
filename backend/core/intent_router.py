@@ -162,11 +162,15 @@ class IntentRouter:
             return
 
         # TIER-0: Deterministic reflexes (time, date, greetings, status, screenshot)
-        reflex = check_reflex(text)
+        prior_refs = conversation_context.get_references(valid_sid) if valid_sid else {}
+        allow_tz_followup = prior_refs.get("last_topic") == "world_time"
+        reflex = check_reflex(text, allow_world_time_followup=allow_tz_followup)
         if reflex and reflex.action == "TAKE_SCREENSHOT":
             self.bus.emit("TAKE_SCREENSHOT", {"request_id": request_id})
             return
         if reflex and reflex.response:
+            if valid_sid and reflex.params.get("world_time"):
+                conversation_context.update_references(valid_sid, last_topic="world_time")
             conversation_context.append_turn(session_id, "user", raw_text)
             conversation_context.append_turn(session_id, "assistant", reflex.response)
             self.bus.emit("AGENT_RESPONSE_COMPLETE", {

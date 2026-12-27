@@ -377,3 +377,82 @@ def test_phase2_validate_task_plan_enforces_registry_and_approval():
     # Shell injection rejected
     with pytest.raises(StructuredReasoningError, match="shell-like"):
         validate_task_plan({"goal": "x", "steps": [{"tool_id": "fs.read_file", "params": {"path": "/tmp/a; rm -rf /"}}]}, reg)
+
+
+def test_world_time_resolution_japan_and_correction():
+    import datetime
+    from zoneinfo import ZoneInfo
+    from core.system_reflex import check_reflex, resolve_world_time
+
+    # 2026-12-27 00:49 AM IST == 2026-12-26 19:19 UTC == 2026-12-27 04:19 AM JST
+    fixed_utc = datetime.datetime(2026, 12, 26, 19, 19, tzinfo=datetime.timezone.utc)
+    india_str = fixed_utc.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%I:%M %p").lstrip("0")
+    assert india_str == "12:49 AM"
+
+    japan_reply = resolve_world_time("what is the current time in japan", now_utc=fixed_utc)
+    assert japan_reply is not None
+    assert "4:19 AM" in japan_reply
+    assert "JST" in japan_reply
+    assert "UTC+9" in japan_reply
+    assert "12:49 AM" not in japan_reply
+
+    correction_reply = resolve_world_time("i asked the time in japan country", now_utc=fixed_utc)
+    assert correction_reply is not None
+    assert "apologies" in correction_reply.lower()
+    assert "4:19 AM" in correction_reply
+    assert "JST" in correction_reply
+
+    # Unknown location never silently falls back to local system time
+    unknown_reply = resolve_world_time("what time is it in narnia", now_utc=fixed_utc)
+    assert unknown_reply is not None
+    assert "couldn't resolve" in unknown_reply.lower()
+
+    # End-to-end check_reflex routing uses world time instead of local time
+    r = check_reflex("what is the current time in japan")
+    assert r is not None
+    assert "JST" in r.response
+    assert r.params.get("world_time") is True
+
+    # NeuralBrain must not hijack 'current time in japan' with local time
+    nb = NeuralBrain()
+    assert nb.process("what is the current time in japan") is None
+
+
+def test_international_timezones_dst_usa_and_followups():
+    import datetime
+    from core.system_reflex import resolve_world_time
+
+    # 2026-12-26 19:26 UTC -> India 12:56 AM (Dec 27), Finland 9:26 PM (Dec 26)
+    winter_utc = datetime.datetime(2026, 12, 26, 19, 26, tzinfo=datetime.timezone.utc)
+
+    fin = resolve_world_time("time in finland", now_utc=winter_utc)
+    assert "9:26 PM" in fin and "EET" in fin and "12:56 AM" not in fin
+
+    ind = resolve_world_time("time in india", now_utc=winter_utc)
+    assert "12:56 AM" in ind and "IST" in ind
+
+    # USA (including typo "timme") returns multiple major time zones instead of one
+    usa = resolve_world_time("whats the timme in usa", now_utc=winter_utc)
+    assert "Eastern" in usa and "Central" in usa and "Mountain" in usa and "Pacific" in usa
+
+    ny = resolve_world_time("time in new york", now_utc=winter_utc)
+    la = resolve_world_time("time in los angeles", now_utc=winter_utc)
+    assert "2:26 PM" in ny and "EST" in ny
+    assert "11:26 AM" in la and "PST" in la
+
+    # DST transitions for London (GMT -> BST) and Finland (EET -> EEST)
+    summer_utc = datetime.datetime(2026, 7, 15, 12, 0, tzinfo=datetime.timezone.utc)
+    lon_winter = resolve_world_time("time in london", now_utc=winter_utc)
+    lon_summer = resolve_world_time("time in london", now_utc=summer_utc)
+    assert "GMT" in lon_winter and "7:26 PM" in lon_winter
+    assert "BST" in lon_summer and "1:00 PM" in lon_summer
+
+    fin_summer = resolve_world_time("time in finland", now_utc=summer_utc)
+    assert "EEST" in fin_summer and "3:00 PM" in fin_summer
+
+    # Conversational follow-up & correction
+    fu = resolve_world_time("What about Finland?", now_utc=winter_utc, allow_followup=True)
+    assert fu is not None and "9:26 PM" in fu and "Finland" in fu
+
+    corr = resolve_world_time("No, I meant Japan", now_utc=winter_utc, allow_followup=True)
+    assert corr is not None and "apologies" in corr.lower() and "4:26 AM" in corr and "JST" in corr

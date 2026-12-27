@@ -1317,3 +1317,119 @@ def test_phase4_analyze_camera_frame_rejects_excess_pixel_count():
     )
     assert res["ok"] is False
     assert str(MAX_CAMERA_IMAGE_PIXELS) in res["error"] or "pixel count" in res["error"].lower()
+
+
+def test_phase5_local_vlm_discovery_missing_projector_and_unload(tmp_path):
+    from unittest.mock import MagicMock
+    from core.vision.engine import LocalVisionProvider
+
+    # Missing mmproj projector reports unavailable
+    (tmp_path / "SmolVLM2-500M-Video-Instruct-Q8_0.gguf").write_bytes(b"GGUF" + b"\x00" * 24)
+    vlm = LocalVisionProvider(models_dir=tmp_path)
+    assert vlm.discover_vlm() is None
+    assert vlm.status()["available"] is False
+
+    # Adding matching mmproj enables discovery with MTMDChatHandler
+    (tmp_path / "mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf").write_bytes(b"GGUF" + b"\x00" * 24)
+    spec = vlm.discover_vlm()
+    assert spec is not None
+    assert spec["handler"] == "MTMDChatHandler"
+
+    # Unload releases mock model deterministically
+    fake_llm = MagicMock()
+    vlm._llm = fake_llm
+    vlm._loaded_name = spec["name"]
+    assert vlm.unload() is True
+    fake_llm.close.assert_called_once()
+    assert vlm.unload() is False
+
+
+def test_phase6_temporal_frame_buffer_change_detection_isolation_and_ttl():
+    import cv2
+    import numpy as np
+    from core.vision.engine import TemporalFrameBuffer
+
+    def _jpg(img):
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        assert ok
+        return bytes(buf)
+
+    white = _jpg(np.full((180, 320, 3), 255, dtype=np.uint8))
+    dark_box = np.full((180, 320, 3), 255, dtype=np.uint8)
+    dark_box[20:160, 40:280] = (0, 0, 0)
+    changed = _jpg(dark_box)
+
+    buf = TemporalFrameBuffer(ttl_s=30.0)
+
+    # First frame: no previous reference
+    r1 = buf.compare_and_update("s1", "owner-a", white, now=100.0)
+    assert r1["has_previous"] is False and r1["changed"] is False
+
+    # Identical frame: minimal/no change
+    r2 = buf.compare_and_update("s1", "owner-a", white, now=105.0)
+    assert r2["has_previous"] is True and r2["changed"] is False
+
+    # Changed frame: detects actual visual change and elapsed time
+    r3 = buf.compare_and_update("s1", "owner-a", changed, now=110.0)
+    assert r3["has_previous"] is True and r3["changed"] is True
+    assert r3["change_fraction"] > 0.2 and r3["elapsed_s"] == 5.0
+
+    # Cross-owner access rejected
+    with pytest.raises(PermissionError):
+        buf.compare_and_update("s1", "owner-b", white, now=112.0)
+
+    # Stale frame (> ttl_s): never invents motion
+    r_stale = buf.compare_and_update("s1", "owner-a", white, now=200.0)
+    assert r_stale["has_previous"] is False and r_stale.get("stale_previous") is True
+
+    # Clear releases retained thumbnails cleanly
+    assert buf.clear("s1", owner_id="owner-a") is True
+    assert buf.clear("s1", owner_id="owner-a") is False
+
+
+def test_phase6_ocr_only_question_routing():
+    from api.http_server import _is_ocr_only_question
+
+    assert _is_ocr_only_question("Read this screen") is True
+    assert _is_ocr_only_question("What does that sign say?") is True
+    assert _is_ocr_only_question("What text is written on the bottle?") is True
+    assert _is_ocr_only_question("Describe the objects on my desk") is False
+    assert _is_ocr_only_question("What color is that object?") is False
+    assert _is_ocr_only_question("What changed since the previous frame?") is False
+
+
+def test_phase6_closure_temporal_eviction_stale_obs_and_in_flight_flag():
+    import time
+    import cv2
+    import numpy as np
+    from core.vision.engine import LocalVisionProvider, TemporalFrameBuffer, VisualSessionMemory
+
+    def _jpg(val: int):
+        img = np.full((90, 160, 3), val, dtype=np.uint8)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        assert ok
+        return bytes(buf)
+
+    # 1. TemporalFrameBuffer enforces max_sessions LRU eviction
+    base = time.time()
+    buf = TemporalFrameBuffer(ttl_s=60.0, max_sessions=2)
+    buf.compare_and_update("s1", "o1", _jpg(10), now=base)
+    buf.compare_and_update("s2", "o2", _jpg(20), now=base + 1.0)
+    buf.compare_and_update("s3", "o3", _jpg(30), now=base + 2.0)
+    assert buf.session_count(now=base + 2.0) == 2
+    assert buf.clear("s1", owner_id="o1") is False  # evicted LRU session
+    assert buf.clear("s2", owner_id="o2") is True
+    assert buf.clear("s3", owner_id="o3") is True
+
+    # 2. VisualSessionMemory.get_latest_fresh rejects stale observations
+    mem = VisualSessionMemory(max_items_per_session=5, ttl_s=300.0)
+    mem.record("cam1", {"summary": "blue bottle on desk"}, owner_id="owner-a")
+    assert mem.get_latest_fresh("cam1", owner_id="owner-a", max_age_s=60.0) is not None
+    # Cross-owner cannot read
+    assert mem.get_latest_fresh("cam1", owner_id="owner-b", max_age_s=60.0) is None
+    # Stale timestamp returns None
+    assert mem.get_latest_fresh("cam1", owner_id="owner-a", max_age_s=60.0, now=time.time() + 120.0) is None
+
+    # 3. LocalVisionProvider tracks in_flight state safely
+    vlm = LocalVisionProvider()
+    assert vlm.is_in_flight() is False
