@@ -16,6 +16,18 @@ from core.model_provider import (
 
 logger = logging.getLogger("LLM_ORCHESTRATOR")
 
+INFERENCE_POLICY = "LOCAL_ONLY"
+
+
+def enforce_local_only(mode: Optional[LLMMode] = None) -> None:
+    """Authoritative runtime guard enforcing strict LOCAL_ONLY inference policy."""
+    if INFERENCE_POLICY != "LOCAL_ONLY":
+        raise OfflineModeError(f"Unsupported inference policy: {INFERENCE_POLICY}")
+    if mode is not None and mode != LLMMode.LOCAL_ONLY:
+        raise OfflineModeError(
+            f"Inference mode '{mode.value}' is disabled. MAX enforces LOCAL_ONLY policy."
+        )
+
 
 class LLMOrchestrator:
     """
@@ -39,11 +51,13 @@ class LLMOrchestrator:
     ):
         settings = load_settings(load_dotenv_file=True)
         self.llm_mode = llm_mode if llm_mode is not None else settings.llm_mode
+        self._injected_router = router is not None
         self.local_brain = MaxBrain()
 
         if router is not None:
             self.router = router
         else:
+            enforce_local_only(self.llm_mode)
             default_name = default_provider or settings.default_provider
             fallback_name = fallback_provider if fallback_provider is not None else settings.fallback_provider
             self.router = ModelRouter(
@@ -76,11 +90,13 @@ class LLMOrchestrator:
         """Streams from the policy-selected provider. Raises ProviderError on failure."""
         from core.memory.store import format_memory_context
 
+        if not self._injected_router:
+            enforce_local_only(self.llm_mode)
         capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
         provider = self.router.select(
             capability=capability,
             preferred=preferred_provider,
-            allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
+            allow_fallback=(self._injected_router and self.llm_mode != LLMMode.LOCAL_ONLY),
         )
         mem_ctx = format_memory_context(prompt, memory_store=memory_store, session_id=session_id)
         combined_context = "\n\n".join(p for p in (extra_context, mem_ctx) if p)
@@ -109,11 +125,13 @@ class LLMOrchestrator:
         """Non-streaming generation through the policy-selected provider."""
         from core.memory.store import format_memory_context
 
+        if not self._injected_router:
+            enforce_local_only(self.llm_mode)
         capability = ModelCapability.REASONING if use_reasoning else ModelCapability.CHAT
         provider = self.router.select(
             capability=capability,
             preferred=preferred_provider,
-            allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
+            allow_fallback=(self._injected_router and self.llm_mode != LLMMode.LOCAL_ONLY),
         )
         mem_ctx = format_memory_context(prompt, memory_store=memory_store, session_id=session_id)
         combined_context = "\n\n".join(p for p in (extra_context, mem_ctx) if p)
@@ -136,10 +154,12 @@ class LLMOrchestrator:
         timeout_s: float = 45.0,
     ) -> str:
         """Vision analysis routed strictly through ModelRouter policy."""
+        if not self._injected_router:
+            enforce_local_only(self.llm_mode)
         provider = self.router.select(
             capability=ModelCapability.VISION,
             preferred=preferred_provider,
-            allow_fallback=(self.llm_mode != LLMMode.LOCAL_ONLY),
+            allow_fallback=(self._injected_router and self.llm_mode != LLMMode.LOCAL_ONLY),
         )
         req = ModelRequest(
             prompt=prompt,
@@ -169,6 +189,8 @@ class LLMOrchestrator:
                 "engine": "MAX_CORE_LOCAL",
             }
 
+        if not self._injected_router:
+            enforce_local_only(self.llm_mode)
         if self.llm_mode == LLMMode.LOCAL_ONLY:
             raise OfflineModeError("Cloud intent classification blocked in local_only mode.")
 

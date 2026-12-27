@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import logging
 import re
+import secrets
 import threading
 import time
 from enum import Enum
@@ -50,6 +53,150 @@ _CANCEL_PHRASE_RE = re.compile(
     r"^\s*(?:no[,\s]+cancel|cancel(?:\s+(?:it|action|that))?|deny(?:\s+(?:it|action|that))?|stop\s+it)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
+_AMBIGUOUS_CONFIRM_RE = re.compile(
+    r"^\s*(?:yes|yeah|yep|yup|ok|okay|sure|go\s+ahead|do\s+it|no|nope)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+TRUSTED_VOICE_CONFIRMATION_SOURCES = frozenset({"voice"})
+_VOICE_PROVENANCE_SECRET = secrets.token_hex(32)
+_VOICE_PROVENANCE_TTL_S = 120.0
+_provenance_lock = threading.Lock()
+_consumed_provenance_markers: Dict[str, int] = {}  # nonce -> monotonic expiry_ms
+_MAX_CONSUMED_MARKERS = 512
+
+
+def _sign_provenance_payload(session_id: str, request_id: str, nonce: str, issued_ms: int) -> str:
+    msg = f"{session_id or ''}|{request_id or ''}|{nonce}|{issued_ms}".encode("utf-8")
+    return hmac.new(_VOICE_PROVENANCE_SECRET.encode("ascii"), msg, hashlib.sha256).hexdigest()
+
+
+def _purge_expired_consumed_locked(now_ms: int) -> None:
+    expired = [n for n, exp_ms in _consumed_provenance_markers.items() if exp_ms <= now_ms]
+    for n in expired:
+        _consumed_provenance_markers.pop(n, None)
+
+
+def issue_voice_provenance_marker(
+    session_id: str,
+    request_id: str,
+    *,
+    _issued_ms: Optional[int] = None,
+) -> str:
+    """Issues a nonce+monotonic-timestamp HMAC marker bound to session_id and request_id."""
+    nonce = secrets.token_hex(16)
+    issued_ms = int(time.monotonic() * 1000) if _issued_ms is None else int(_issued_ms)
+    sig = _sign_provenance_payload(session_id, request_id, nonce, issued_ms)
+    return f"{nonce}.{issued_ms}.{sig}"
+
+
+def _parse_and_verify_marker(
+    marker: Optional[str],
+    session_id: str,
+    request_id: str,
+    max_age_s: float = _VOICE_PROVENANCE_TTL_S,
+) -> Optional[Tuple[str, int]]:
+    if not isinstance(marker, str) or not marker:
+        return None
+    parts = marker.split(".")
+    if len(parts) != 3:
+        return None
+    nonce, issued_str, sig = parts
+    if not nonce or not issued_str.isdigit() or not sig:
+        return None
+    issued_ms = int(issued_str)
+    expected = _sign_provenance_payload(session_id, request_id, nonce, issued_ms)
+    if not hmac.compare_digest(sig, expected):
+        return None
+    now_ms = int(time.monotonic() * 1000)
+    ttl_ms = max(1, int(float(max_age_s) * 1000))
+    if issued_ms > now_ms + 1000 or (now_ms - issued_ms) > ttl_ms:
+        return None
+    return nonce, issued_ms + ttl_ms
+
+
+def verify_voice_provenance_marker(
+    marker: Optional[str],
+    session_id: str,
+    request_id: str,
+    *,
+    max_age_s: float = _VOICE_PROVENANCE_TTL_S,
+) -> bool:
+    """Constant-time verification (non-consuming) of marker signature and monotonic lifetime."""
+    return _parse_and_verify_marker(marker, session_id, request_id, max_age_s=max_age_s) is not None
+
+
+def consume_voice_provenance_marker(
+    marker: Optional[str],
+    session_id: str,
+    request_id: str,
+    *,
+    max_age_s: float = _VOICE_PROVENANCE_TTL_S,
+) -> bool:
+    """
+    Atomically verifies and consumes a nonce+monotonic-expiry voice provenance marker.
+    Never evicts an unexpired consumed nonce; fails closed when capacity is reached.
+    """
+    parsed = _parse_and_verify_marker(marker, session_id, request_id, max_age_s=max_age_s)
+    if parsed is None:
+        return False
+    nonce, expiry_ms = parsed
+    now_ms = int(time.monotonic() * 1000)
+    with _provenance_lock:
+        _purge_expired_consumed_locked(now_ms)
+        if nonce in _consumed_provenance_markers:
+            return False
+        if len(_consumed_provenance_markers) >= _MAX_CONSUMED_MARKERS:
+            return False
+        _consumed_provenance_markers[nonce] = expiry_ms
+    return True
+
+
+def is_trusted_voice_source(source: Optional[str]) -> bool:
+    """Strict allowlist: only finalized voice pipeline transcripts may authorize confirmations."""
+    if not isinstance(source, str):
+        return False
+    return source.strip().lower() in TRUSTED_VOICE_CONFIRMATION_SOURCES
+
+
+def is_untrusted_voice_source(source: Optional[str]) -> bool:
+    """Returns True for any missing, unknown, or non-voice source."""
+    return not is_trusted_voice_source(source)
+
+
+def is_ambiguous_confirmation(text: str) -> bool:
+    """Returns True for bare yes/no/ok utterances that require explicit clarification."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_AMBIGUOUS_CONFIRM_RE.match(text)) and parse_voice_confirmation(text) is None
+
+
+def format_task_speech_summary(record: Any) -> str:
+    """
+    Produces a concise, honest, non-leaking spoken status summary for a TaskRecord.
+    Never speaks approval tokens, typed text, passwords, or private browser contents.
+    """
+    status_val = getattr(getattr(record, "status", None), "value", str(getattr(record, "status", "") or "")).lower()
+    if status_val == "awaiting_approval":
+        return "Waiting for your approval. Please say 'Yes, confirm' to approve or 'No, cancel' to cancel."
+    if status_val == "completed":
+        steps = list(getattr(record, "steps", None) or [])
+        if steps:
+            all_verified = all(
+                bool(((getattr(s, "result", None) or {}).get("data") or {}).get("verified", True))
+                for s in steps
+                if getattr(getattr(s, "status", None), "value", "") == "completed"
+            )
+            if not all_verified:
+                return "I couldn't verify that action."
+        return "The operation completed successfully."
+    if status_val == "cancelled":
+        summary = str(getattr(record, "final_summary", "") or "")
+        if "still finishing" in summary.lower():
+            return "Cancellation requested; the current operation is still finishing."
+        return "Task cancelled."
+    if status_val == "failed":
+        return "I couldn't complete that action."
+    return "Working on your request."
 
 
 def parse_voice_confirmation(text: str) -> Optional[str]:
@@ -181,6 +328,7 @@ class VoiceSessionController:
             "source": "voice",
             "session_id": self.session_id,
             "request_id": self.active_request_id,
+            "_voice_provenance": issue_voice_provenance_marker(self.session_id, self.active_request_id),
             "context": {"channel": "voice", "session_id": self.session_id},
         })
         return True

@@ -13,27 +13,17 @@ from agents.tts_agent import TTSAgent
 logger = logging.getLogger("VOICE_SERVICE")
 
 class VoiceService:
-    def __init__(self, orchestrator):
-        """
-        Initialize voice service
-        orchestrator: MAX OS Orchestrator instance
-        """
-        self.orchestrator = orchestrator
-        self.enabled = False
-        self.thread = None
-        
-        # Initialize voice agents
-        try:
-            self.stt = STTAgent(model_size="base")
-            self.tts = TTSAgent()
-            self.wake_word = WakeWordDetector(
-                keyword="hey max",
-                on_wake=self.on_wake_word_detected
-            )
-            logger.info("✅ Voice Service initialized")
-        except Exception as e:
-            logger.error(f"❌ Voice Service Init Failed: {e}")
-            self.enabled = False
+    """
+    Deprecated legacy voice adapter.
+    Disabled in favor of the single authoritative AgentBus + VoiceSessionController
+    + TTSAgent(bus, task_engine=get_task_engine()) pipeline.
+    """
+
+    def __init__(self, orchestrator=None):
+        raise RuntimeError(
+            "Legacy VoiceService is disabled; use the shared AgentBus and "
+            "TTSAgent(bus, task_engine=get_task_engine()) pipeline."
+        )
     
     def on_wake_word_detected(self):
         """Called when Sound is detected (VAD)"""

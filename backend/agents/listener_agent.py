@@ -137,11 +137,17 @@ class ListenerAgent:
             # 2. FINALIZATION / COGNITIVE HANDOFF
             if self.is_processing and full_transcript:
                 logger.info(f"📝 Listener: Final Sequence -> '{full_transcript}'")
+                from core.voice.session import issue_voice_provenance_marker
+                ctx = payload.get("context") or {}
+                sid = payload.get("session_id") or (ctx.get("session_id") if isinstance(ctx, dict) else "") or ""
+                rid = str(request_id or "")
                 self.bus.emit("VOICE_TEXT", {
                     "text": full_transcript,
                     "source": "voice",
+                    "session_id": sid,
                     "request_id": request_id,
-                    "context": payload.get("context", {})
+                    "_voice_provenance": issue_voice_provenance_marker(sid, rid),
+                    "context": ctx,
                 })
         
         except Exception as e:

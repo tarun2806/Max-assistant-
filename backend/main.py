@@ -394,12 +394,13 @@ def initialize_swarm():
         from skills.gui_skill import GUISkill
         from skills.youtube_skill import YouTubeSkill
         from core.workflow_engine import workflow_engine
+        from core.tasks import get_task_engine
 
         critical_agents = {
             "cognition": lambda: CognitionAgent(bus, brain),
             "command": lambda: CommandAgent(bus),
             "memory": lambda: MemoryAgent(bus),
-            "tts": lambda: TTSAgent(bus),
+            "tts": lambda: TTSAgent(bus, task_engine=get_task_engine()),
             "telemetry": lambda: TelemetryAgent(bus).start(),
             "vision": lambda: VisionAgent(bus),
             "diagnosis": lambda: SelfDiagnosisAgent(bus),

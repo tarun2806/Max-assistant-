@@ -65,21 +65,124 @@ class IntentRouter:
         # Structured intent check (cancellation, clarification, unsupported, multi-step)
         from core.conversation_context import conversation_context
         from core.intent import IntentCategory, IntentClassifier
+        from core.voice.session import (
+            consume_voice_provenance_marker,
+            format_task_speech_summary,
+            is_ambiguous_confirmation,
+            is_untrusted_voice_source,
+            parse_voice_confirmation,
+            resolve_voice_confirmation,
+        )
 
+        source = str(payload.get("source") or "").strip().lower()
         valid_sid: Optional[str] = session_id.strip() if conversation_context.is_valid_session_id(session_id) else None
         session_history = conversation_context.get_context(valid_sid)
         structured = IntentClassifier().classify_sync(raw_text, context=session_history)
 
+        # Session-scoped voice confirmation/rejection for an active awaiting_approval task.
+        # Requires allowlisted source='voice' AND single-use process-local HMAC provenance marker.
+        if (
+            valid_sid is not None
+            and not is_untrusted_voice_source(source)
+            and (parse_voice_confirmation(raw_text) is not None or is_ambiguous_confirmation(raw_text))
+            and consume_voice_provenance_marker(payload.get("_voice_provenance"), valid_sid, str(request_id or ""))
+        ):
+            try:
+                from core.tasks import get_task_engine
+                engine = get_task_engine()
+                recent = engine.list_tasks(session_id=valid_sid, limit=10)
+                awaiting_list = [t for t in recent if t.get("status") == "awaiting_approval"]
+            except Exception:
+                engine = None
+                awaiting_list = []
+
+            if engine is not None and len(awaiting_list) > 1:
+                self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                    "text": "There are multiple actions awaiting approval. Please confirm the specific task in the interface.",
+                    "task_status": "awaiting_approval",
+                    "needs_clarification": True,
+                    "request_id": request_id,
+                })
+                return
+
+            awaiting = awaiting_list[0] if len(awaiting_list) == 1 else None
+            if engine is not None and awaiting is not None:
+                task_id = awaiting.get("task_id", "")
+                pending_tok = engine.get_pending_approval_token(task_id, session_id=valid_sid)
+                decision, msg = resolve_voice_confirmation(
+                    raw_text,
+                    pending_tok,
+                    permission_mgr=engine.permissions,
+                    session_id=valid_sid,
+                )
+                if decision == "confirmed" and pending_tok:
+                    resumed = engine.approve_step(task_id, pending_tok, session_id=valid_sid)
+                    gen = engine.get_task_generation(resumed.task_id, session_id=valid_sid)
+                    engine.publish_if_current(
+                        resumed.task_id,
+                        session_id=valid_sid,
+                        generation=gen,
+                        publish=lambda: self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                            "text": format_task_speech_summary(resumed),
+                            "task_id": resumed.task_id,
+                            "task_status": resumed.status.value,
+                            "task_session_id": valid_sid,
+                            "task_generation": gen,
+                            "request_id": request_id,
+                        }),
+                    )
+                    return
+                if decision == "cancelled":
+                    engine.cancel_task(task_id, session_id=valid_sid)
+                    self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                        "text": "Action cancelled.",
+                        "task_id": task_id,
+                        "task_status": "cancelled",
+                        "cancelled": True,
+                        "request_id": request_id,
+                    })
+                    return
+                if decision in ("ambiguous", "expired", "no_pending"):
+                    self.bus.emit("AGENT_RESPONSE_COMPLETE", {
+                        "text": msg or "Please say 'Yes, confirm' to approve or 'No, cancel' to cancel.",
+                        "task_id": task_id,
+                        "task_status": "awaiting_approval",
+                        "needs_clarification": True,
+                        "request_id": request_id,
+                    })
+                    return
+
         if structured.category == IntentCategory.CANCELLATION:
+            cancelled_summary = "Cancelled, Sir."
+            cancelled_task_id = None
             if valid_sid is not None:
                 self._pending_message_target.pop(valid_sid, None)
+                try:
+                    from core.tasks import get_task_engine
+                    engine = get_task_engine()
+                    recent = engine.list_tasks(session_id=valid_sid, limit=10)
+                    active = next(
+                        (t for t in recent if t.get("status") in ("pending", "running", "awaiting_approval")),
+                        None,
+                    )
+                    if active is not None:
+                        cancelled_task_id = active.get("task_id")
+                        c_rec = engine.cancel_task(cancelled_task_id, session_id=valid_sid)
+                        if c_rec is not None:
+                            cancelled_summary = format_task_speech_summary(c_rec)
+                except Exception:
+                    pass
             self.bus.emit("STOP_LISTENER", {"request_id": request_id})
             self.bus.emit("STOP_OUTPUT", {"request_id": request_id})
-            self.bus.emit("AGENT_RESPONSE_COMPLETE", {
-                "text": "Cancelled, Sir.",
+            resp_payload: Dict[str, Any] = {
+                "text": cancelled_summary,
                 "request_id": request_id,
                 "cancelled": True,
-            })
+            }
+            if cancelled_task_id:
+                resp_payload["task_id"] = cancelled_task_id
+                resp_payload["task_status"] = "cancelled"
+            self.bus.emit("AGENT_RESPONSE_COMPLETE", resp_payload)
             return
 
         # Multi-turn messaging follow-up: strictly scoped to validated session_id (never shared default)

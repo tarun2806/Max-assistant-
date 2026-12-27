@@ -59,27 +59,48 @@ class Orchestrator:
         """
         text = payload.get("text")
         request_id = payload.get("response_id") or payload.get("request_id")
-        
+
         if not text:
             return
 
-        # 🧠 Authoritative History Update (Assistant Turn)
-        self.bus.emit("STM_UPDATE", {
-            "role": "assistant",
-            "content": text,
-            "res_id": request_id
-        }, sender="orchestrator")
+        # Atomically validate ownership and publish STM_UPDATE + INTERACTION_FINAL
+        # so supersession or cancellation cannot interleave between check and emit.
+        task_id = payload.get("task_id")
 
-        # Synchronized Emission: The heartbeat of v4.2 stability
-        self.bus.emit("INTERACTION_FINAL", {
-            "text": text,
-            "request_id": request_id,
-            "payload": payload,
-            "timestamp": datetime.now().strftime("%I:%M:%S %p")
-        }, sender="orchestrator", priority=1)
-        
+        def _emit_final():
+            self.bus.emit("STM_UPDATE", {
+                "role": "assistant",
+                "content": text,
+                "res_id": request_id
+            }, sender="orchestrator")
+            self.bus.emit("INTERACTION_FINAL", {
+                "text": text,
+                "request_id": request_id,
+                "payload": payload,
+                "timestamp": datetime.now().strftime("%I:%M:%S %p")
+            }, sender="orchestrator", priority=1)
+
+        if task_id and not payload.get("cancelled"):
+            try:
+                from core.tasks import get_task_engine
+                gen = payload.get("task_generation")
+                sid = str(payload.get("task_session_id") or payload.get("session_id") or "")
+                published = get_task_engine().publish_if_current(
+                    str(task_id),
+                    session_id=sid,
+                    generation=gen,
+                    publish=_emit_final,
+                )
+                if not published:
+                    logger.info("Orchestrator: Dropping stale completion for task_id=%s.", task_id)
+                    return
+            except Exception:
+                return
+        else:
+            _emit_final()
+
         logger.info(f"🏁 Orchestrator: Finalized Interaction {request_id}")
-        
+
         # Return system to IDLE or READY
         kernel_state.set_state(SystemState.IDLE)
 

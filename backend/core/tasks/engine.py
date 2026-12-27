@@ -1,5 +1,6 @@
 import concurrent.futures
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -159,13 +160,128 @@ class AutonomousTaskEngine:
             self.browser_manager = reg_mgr if reg_mgr is not None else browser_manager
         self.store = store or TaskStore()
         self.permissions = perm_mgr or default_permission_manager
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._active: Dict[str, TaskRecord] = {}
         self._cancelled: set = set()
         self._running_tasks: set = set()
         self._cancel_events: Dict[str, threading.Event] = {}
         self._active_workers: Dict[str, threading.Thread] = {}
         self._pending_tokens: Dict[Tuple[str, str], str] = {}  # (task_id, step_id) -> token
+        self._session_current_task: Dict[str, Tuple[str, int]] = {}  # session_id -> (task_id, generation)
+        self._session_gen_counter: Dict[str, int] = {}
+        self._tts_reservations: Dict[str, Tuple[str, str, int]] = {}  # dispatch_id -> (task_id, session_id, generation)
+
+    def get_task_generation(self, task_id: str, session_id: str = "") -> Optional[int]:
+        """Returns the current ownership generation for task_id in session_id, if it is the owner."""
+        sid = session_id or ""
+        with self._lock:
+            owner = self._session_current_task.get(sid)
+            if owner is not None and owner[0] == task_id:
+                return owner[1]
+        return None
+
+    def can_publish_task_result(
+        self,
+        task_id: str,
+        session_id: str = "",
+        generation: Optional[int] = None,
+    ) -> bool:
+        """
+        Single authoritative guard preventing cancelled or superseded tasks from
+        publishing stale results, events, or TTS speech.
+        """
+        sid = session_id or ""
+        with self._lock:
+            if task_id in self._cancelled:
+                return False
+            owner = self._session_current_task.get(sid)
+            if owner is None or owner[0] != task_id:
+                return False
+            if generation is not None and owner[1] != int(generation):
+                return False
+            return True
+
+    def publish_if_current(
+        self,
+        task_id: str,
+        session_id: str = "",
+        generation: Optional[int] = None,
+        publish=None,
+    ) -> bool:
+        """
+        Atomically validates task ownership and invokes a fast, non-blocking
+        publication callback under the engine RLock so supersession or
+        cancellation cannot interleave between validation and publication.
+        """
+        sid = session_id or ""
+        with self._lock:
+            if task_id in self._cancelled:
+                return False
+            owner = self._session_current_task.get(sid)
+            if owner is None or owner[0] != task_id:
+                return False
+            if generation is not None and owner[1] != int(generation):
+                return False
+            if callable(publish):
+                ret = publish()
+                if inspect.isawaitable(ret):
+                    if inspect.iscoroutine(ret):
+                        ret.close()
+                    raise TypeError("publish_if_current requires a synchronous non-awaitable callback.")
+            return True
+
+    def reserve_tts_dispatch(self, task_id: str, session_id: str, generation: int, dispatch_id: str) -> bool:
+        """Creates a single-use TTS dispatch reservation bound to the current task owner."""
+        if not task_id or not dispatch_id or isinstance(generation, bool) or not isinstance(generation, int):
+            return False
+        sid = session_id or ""
+        with self._lock:
+            if task_id in self._cancelled:
+                return False
+            owner = self._session_current_task.get(sid)
+            if owner is None or owner != (task_id, generation):
+                return False
+            self._tts_reservations[dispatch_id] = (task_id, sid, generation)
+            return True
+
+    def consume_tts_dispatch(self, dispatch_id: str, task_id: str, session_id: str, generation: int) -> bool:
+        """Atomically consumes a single-use TTS reservation if the task is still current."""
+        ok, _ = self.launch_tts_if_current(dispatch_id, task_id, session_id, generation, launch=None)
+        return ok
+
+    def launch_tts_if_current(
+        self,
+        dispatch_id: str,
+        task_id: str,
+        session_id: str,
+        generation: int,
+        launch=None,
+    ):
+        """
+        Atomically validates and consumes a single-use TTS dispatch reservation, then
+        executes the short synchronous process-launch callback before releasing _lock.
+        Rejects awaitable callbacks explicitly.
+        """
+        if not task_id or not dispatch_id or isinstance(generation, bool) or not isinstance(generation, int):
+            return False, None
+        sid = session_id or ""
+        with self._lock:
+            entry = self._tts_reservations.pop(dispatch_id, None)
+            if entry is None or entry != (task_id, sid, generation):
+                return False, None
+            if task_id in self._cancelled:
+                return False, None
+            owner = self._session_current_task.get(sid)
+            if owner is None or owner != (task_id, generation):
+                return False, None
+            if launch is None:
+                return True, None
+            ret = launch()
+            if inspect.isawaitable(ret):
+                if inspect.iscoroutine(ret):
+                    ret.close()
+                raise TypeError("launch_tts_if_current requires a synchronous non-awaitable callback.")
+            return True, ret
 
     def is_worker_active(self, task_id: str) -> bool:
         """Returns True if an underlying execution thread for task_id is still alive."""
@@ -260,6 +376,8 @@ class AutonomousTaskEngine:
             return None
         with self._lock:
             self._cancelled.add(task_id)
+            for did in [k for k, v in self._tts_reservations.items() if v[0] == task_id]:
+                self._tts_reservations.pop(did, None)
             ev = self._cancel_events.get(task_id)
             if ev is not None:
                 ev.set()
@@ -287,6 +405,19 @@ class AutonomousTaskEngine:
 
     def approve_step(self, task_id: str, confirmation_token: str, session_id: str = "") -> TaskRecord:
         return self.run_task(task_id, confirmation_token=confirmation_token, session_id=session_id)
+
+    def get_pending_approval_token(self, task_id: str, session_id: str = "") -> Optional[str]:
+        """Returns the live in-memory approval token only for the owning session."""
+        rec = self.get_task(task_id, session_id=session_id)
+        if rec is None or rec.status != TaskStatus.AWAITING_APPROVAL:
+            return None
+        with self._lock:
+            for s in rec.steps:
+                if s.status == StepStatus.AWAITING_APPROVAL:
+                    tok = self._pending_tokens.get((task_id, s.step_id)) or s.approval_token
+                    if tok:
+                        return tok
+        return None
 
     def is_multi_step_task_request(self, text: str) -> bool:
         """
@@ -404,6 +535,14 @@ class AutonomousTaskEngine:
             if worker is not None and worker.is_alive():
                 return rec
             self._running_tasks.add(task_id)
+            sid = rec.session_id or ""
+            cur_owner = self._session_current_task.get(sid)
+            if cur_owner is None or cur_owner[0] != task_id:
+                nxt_gen = self._session_gen_counter.get(sid, 0) + 1
+                self._session_gen_counter[sid] = nxt_gen
+                self._session_current_task[sid] = (task_id, nxt_gen)
+                for did in [k for k, v in self._tts_reservations.items() if v[1] == sid and v[0] != task_id]:
+                    self._tts_reservations.pop(did, None)
 
         try:
             return self._run_task_body(rec, task_id, confirmation_token=confirmation_token)
